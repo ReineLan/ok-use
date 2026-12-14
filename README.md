@@ -10,6 +10,10 @@
 [![MCP](https://img.shields.io/badge/MCP-server-2a78d6)](https://modelcontextprotocol.io)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-2a78d6)](LICENSE)
 
+[![ok-use vs computer use, a 3-minute video](https://img.youtube.com/vi/7-jWYT-vDBg/maxresdefault.jpg)](https://youtu.be/7-jWYT-vDBg)
+
+[Watch the 3-minute intro on YouTube](https://youtu.be/7-jWYT-vDBg) (English, with a Chinese audio track)
+
 </div>
 
 ## Cheaper and faster than built-in computer use
