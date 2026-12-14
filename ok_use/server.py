@@ -6,10 +6,10 @@ the background by default (posted messages + PrintWindow), so the user's own mou
 stay free. Run it elevated (--elevate, or the logon task) to control elevated apps and run admin
 commands.
 
-  ok-use setup            register the elevated task (one UAC prompt) and configure Claude Code / Codex
+  ok-use setup            configure Claude Code / Codex; --admin off|prompt|full chooses admin rights
   ok-use uninstall        undo setup
   ok-use status           show what is installed and running
-  ok-use                  stdio for an agent; relays to the elevated server when the task is installed
+  ok-use                  stdio for an agent; relays to the elevated server with --admin full
   ok-use --local          stdio, always in this process (the agent's own privileges)
   ok-use --http           HTTP on 127.0.0.1:8791 with a bearer token
   ok-use --elevate        HTTP, relaunched as administrator (UAC prompt)
@@ -58,7 +58,7 @@ run of calculator buttons, the clicks on several targets from one screenshot, ty
 with one check (element_text, find_elements or a screenshot) instead of checking after each step. Do not take a \
 screenshot after every action: check once, when the result matters.
 
-SCRIPTS. For work that needs logic between steps (check a state right before acting, loop until something appears, read a list then act on each item) write a short Python script instead of one call per step: `from ok_use.client import connect; ok = connect()` gives every tool as a method (ok.find_elements(window=...), ok.element_action(...), ok.screenshot(window=..., path="x.png")), through the same elevated server. Run it with this server's Python (get_status reports it as "python"; use python.exe, not pythonw.exe).
+SCRIPTS. For work that needs logic between steps (check a state right before acting, loop until something appears, read a list then act on each item) write a short Python script instead of one call per step: `from ok_use.client import connect; ok = connect()` gives every tool as a method (ok.find_elements(window=...), ok.element_action(...), ok.screenshot(window=..., path="x.png")), with the same admin rights as these tools. Run it with this server's Python (get_status reports it as "python"; use python.exe, not pythonw.exe).
 
 COORDINATES. Pixels of the latest screenshot of the same target (the screen, or one window), so take a \
 screenshot of a target before clicking by coordinates. find_elements rects use the same frame.
@@ -348,16 +348,24 @@ def build_server(desktop=None):
 
     @tool()
     async def run_command(command: str, shell: str = 'powershell', cwd: str | None = None,
-                          timeout: float = 120) -> dict:
-        """Run a command with this server's privileges (admin when elevated) and return its output.
-        shell: powershell | pwsh | cmd | none (command is an executable path with arguments)."""
+                          timeout: float = 120, admin: bool = False) -> dict:
+        """Run a command and return its output. shell: powershell | pwsh | cmd | none (command is an
+        executable path with arguments). It runs with this server's privileges: the user's own, unless they
+        chose full admin rights in setup (get_status reports `admin_mode`). admin=True runs it as
+        administrator as that choice allows: off refuses; prompt shows the user a UAC prompt for this one
+        command (they may decline: `declined` in the result); full runs it without asking. Ask for admin only
+        when the command needs it."""
+        from . import win32
+        if admin and not win32.is_admin():
+            from . import admin as admin_rights
+            return await asyncio.to_thread(admin_rights.run_command, command, shell, cwd, timeout)
         return await _run_command(command, shell, cwd, timeout)
 
     @tool()
     def launch(target: str, arguments: str = '', cwd: str | None = None, elevated: bool = False,
                show: str = 'normal') -> dict:
-        """Open an app, file, folder or URL like the Run dialog. elevated=True asks for admin (no prompt when
-        the server is already elevated). show: normal | minimized | maximized | hidden. Returns the windows
+        """Open an app, file, folder or URL like the Run dialog. elevated=True starts it as administrator as
+        the user's admin choice allows: off refuses, prompt shows a UAC prompt, full needs none. show: normal | minimized | maximized | hidden. Returns the windows
         that appear within a few seconds for follow-up actions."""
         return _launch(desk, target, arguments, cwd, elevated, show)
 
@@ -502,6 +510,9 @@ def _launch(desk, target: str, arguments: str, cwd: str | None, elevated: bool, 
     shows = {'normal': 1, 'minimized': 7, 'maximized': 3, 'hidden': 0}
     if show not in shows:
         raise ValueError(f'show must be one of {list(shows)}')
+    if elevated and not win32.is_admin():
+        from . import admin
+        admin.refuse_if_off('launch(elevated=True)')
     before = set(win32.enum_windows())
     win32.shell_execute(target, arguments, cwd, 'runas' if elevated and not win32.is_admin() else 'open',
                         shows[show])
@@ -703,8 +714,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--elevate', action='store_true', help='relaunch as administrator (implies --http)')
     parser.add_argument('--idle-timeout', type=int, default=None,
                         help='HTTP: exit after this many idle seconds (0 = never; the task uses 1800)')
-    parser.add_argument('--no-admin', action='store_true', help='setup: skip the elevated task (no UAC prompt)')
-    parser.add_argument('--at-logon', action='store_true', help='setup: also start the elevated server at logon')
+    parser.add_argument('--admin', choices=['off', 'prompt', 'full'],
+                        help='setup: administrator rights. off: none (default); prompt: a UAC prompt for each '
+                             'admin command; full: the elevated task, no prompts, any program running as you can '
+                             'reach admin rights (default: ask when run interactively, else keep the previous '
+                             'choice, first time off)')
+    parser.add_argument('--no-admin', action='store_true', help=argparse.SUPPRESS)  # old spelling of --admin off
+    parser.add_argument('--at-logon', action='store_true', help='setup: with --admin full, also start the elevated server at logon')
     parser.add_argument('--agent', action='append', choices=['claude', 'codex', 'antigravity'],
                         help='setup: configure only this agent (repeatable; default: every one found)')
     parser.add_argument('--keep-builtin', action='store_true',
@@ -724,7 +740,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from . import install
     if args.command == 'setup':
-        return install.setup(args.port, idle, not args.no_admin, args.at_logon, args.agent, not args.keep_builtin,
+        return install.setup(args.port, idle, 'off' if args.no_admin else args.admin, args.at_logon, args.agent, not args.keep_builtin,
                              args.auto_update, args.auto_approve)
     if args.command == 'update':
         return install.update_command(args.auto_update, args.install)

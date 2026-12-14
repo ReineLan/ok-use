@@ -639,10 +639,17 @@ class Desktop:
             'monitors': [m.as_dict() for m in w.monitors()], 'virtual_screen': list(w.virtual_screen()),
             'cursor': list(w.cursor_pos()),
             'foreground': self.describe(fg) if fg else None,
+            'admin_mode': _admin_mode(),
             'note': None if self.me['elevated'] else
             'Not elevated: windows of elevated apps (controllable=false) cannot receive input, and run_command '
-            'runs without admin rights. Restart the server with --elevate for admin-level control.',
+            'runs without admin rights. run_command(admin=True) follows admin_mode: off refuses, prompt asks the '
+            'user with UAC. Only the user can change admin_mode (ok-use setup --admin).',
         }
+
+
+def _admin_mode() -> str:
+    from . import admin
+    return admin.mode()
 
 
 _STEP = 1 / 120  # seconds between drag moves

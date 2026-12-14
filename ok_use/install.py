@@ -402,13 +402,26 @@ def uninstall_task(result: str | None) -> int:
 
 
 # -- commands ---------------------------------------------------------------------------------
-def setup(port: int, idle_timeout: int, admin: bool, at_logon: bool, agents: list[str] | None,
+def setup(port: int, idle_timeout: int, admin: str | None, at_logon: bool, agents: list[str] | None,
           deny_builtin: bool, auto_update: str | None = None, auto_approve: str | None = None) -> int:
     if _ephemeral():
         _say(f'WARNING: running from a temporary environment ({sys.executable}). The agent config and the task '
              'would point at it. Install first with:  uv tool install ok-use')
     ok = True
-    if admin:
+    admin = choose_admin_mode(admin)
+    if admin != 'full' and task.exists():
+        from .bridge import stop_server
+        stop_server()
+        _say('Removing the elevated task: approve the UAC prompt...')
+        task_ok, msg = _elevated(['uninstall-task'])
+        _say(('  ' if task_ok else '  FAILED: ') + msg)
+        if not task_ok:
+            ok = False
+            _say('  The elevated task is still registered, so programs running as you can still reach admin '
+                 'rights through it. Re-run setup and approve the UAC prompt, or run `ok-use uninstall`.')
+    _say('  ' + ADMIN_MODE_TEXT[admin])
+    if admin == 'full':
+        _say(FULL_ADMIN_WARNING)
         _say('Registering the elevated task: approve the UAC prompt (one time)...')
         args = ['install-task', '--port', str(port), '--idle-timeout', str(idle_timeout), '--user', task.current_user()]
         if at_logon:
@@ -463,6 +476,7 @@ def status() -> int:
     print(json.dumps({
         'python': sys.executable,
         'this_process_elevated': win32.is_admin(),
+        'admin_mode': settings.load().get('admin_mode') or ('full' if task.exists() else 'off'),
         'task_installed': task.exists(),
         'server': info and {k: info[k] for k in ('url', 'pid', 'elevated')},
         'tools_auto_approved': bool(settings.load().get('auto_approve', False)),
@@ -489,21 +503,75 @@ def _ask(question: str) -> str | None:
         return None
 
 
+ADMIN_MODE_TEXT = {
+    'off': 'Admin rights: off. ok-use runs with your own rights; admin commands and elevated apps are refused.',
+    'prompt': 'Admin rights: prompt. Each admin command shows a UAC prompt for you to approve; elevated apps '
+              'cannot be controlled.',
+    'full': 'Admin rights: full. ok-use runs as administrator through a scheduled task, with no prompts.',
+}
+
+FULL_ADMIN_WARNING = (
+    'WARNING: full admin rights turn off UAC for ok-use. Every ok-use tool runs as administrator, and any '
+    'program running as you (a script the agent wrote, a package install hook, malware) can start the '
+    'elevated server and run commands as administrator without a prompt. Use `ok-use setup --admin prompt` '
+    'to approve each admin command instead.')
+
+
+def choose_admin_mode(choice: str | None) -> str:
+    """off | prompt | full. Asks when run in a terminal without --admin; unattended (an agent ran setup) it
+    keeps the previous choice, else off."""
+    from . import admin
+    if choice is None:
+        answer = _ask('Administrator rights for ok-use?\n'
+                      '  1) off     - none: it cannot run admin commands or control elevated apps (default)\n'
+                      '  2) prompt  - a UAC prompt each time it needs admin, which you approve or decline\n'
+                      '  3) full    - no prompts: it and any program running as you can act as administrator\n'
+                      'Choose [1/2/3]: ')
+        if answer is not None:
+            a = answer.strip().lower()
+            choice = ('prompt' if a in ('2', 'prompt', 'p') else 'full' if a in ('3', 'full', 'f') else 'off')
+    if choice is None:
+        choice = settings.load().get('admin_mode') or ('full' if task.exists() else 'off')
+    admin.set_mode(choice)
+    return choice
+
+
 def choose_auto_approve(choice: str | None) -> bool:
     """Whether Claude Code and Codex run ok-use's tools without asking each time. Asks when run in a terminal
     without --auto-approve; unattended (an agent ran setup) it keeps the previous choice, else asks-each-time."""
-    answer = _ask('Let Claude Code and Codex use ok-use without asking before each action? This includes '
-                  'run_command, which runs as administrator. Without it they ask every time, and '
-                  '`codex exec` cannot use ok-use. [Y/n] ') if choice is None else None
+    from . import admin
+    full = admin.mode() == 'full'
+    question = ('Let Claude Code and Codex use ok-use without asking before each action? This includes '
+                + ('run_command, which runs as administrator with no prompt. ' if full else
+                   'run_command, which runs commands with your rights. ')
+                + 'Without it they ask every time, and `codex exec` cannot use ok-use. '
+                + ('[y/N] ' if full else '[Y/n] '))  # with full admin rights the safe answer is the default
+    answer = _ask(question) if choice is None else None
     if answer is not None:
-        choice = 'no' if answer.strip().lower().startswith('n') else 'yes'
+        a = answer.strip().lower()
+        choice = ('yes' if a.startswith('y') else 'no') if full else ('no' if a.startswith('n') else 'yes')
     state = settings.load()
     # an install from before the question had the rule added without asking: keep it until asked
     previous = state.get('auto_approve', state.get('allowed_tools', False))
     approve = bool(previous) if choice is None else choice == 'yes'
     state['auto_approve'] = approve
     settings.save(state)
+    if approve:
+        _say(AUTO_APPROVE_WARNING_FULL if full else AUTO_APPROVE_WARNING)
     return approve
+
+
+AUTO_APPROVE_WARNING = (
+    'WARNING: auto-approve is on. Claude Code and Codex will run ok-use tools without asking, including '
+    'run_command, which runs any command with your rights. A prompt injection in a page, file or email the '
+    'agent reads can use that with no confirmation. Admin commands still show a UAC prompt (or are refused). '
+    'Turn it off with `ok-use setup --auto-approve no`.')
+
+AUTO_APPROVE_WARNING_FULL = (
+    'WARNING: auto-approve is on with full admin rights. Claude Code and Codex will run ok-use tools without '
+    'asking, and run_command, launch and kill_process run as administrator. A prompt injection in a page, file '
+    'or email the agent reads can then run any command as administrator with no confirmation. Turn it off '
+    'with `ok-use setup --auto-approve no`, or use `--admin prompt`.')
 
 
 def choose_auto_update(choice: str | None) -> str:

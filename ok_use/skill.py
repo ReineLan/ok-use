@@ -38,7 +38,7 @@ Write a script when the steps depend on what you read in between.
 ```python
 from ok_use.client import connect, ToolError
 
-ok = connect()        # the elevated ok-use server when installed (admin apps work), else in-process
+ok = connect()        # the elevated server if the user chose full admin rights, else in-process
 ```
 
 Every ok-use MCP tool is a method with the same name and keyword arguments, returning the tool's JSON result

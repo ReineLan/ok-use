@@ -15,9 +15,9 @@ written to `path` (a PNG/JPEG file) or, without a path, the raw bytes under "ima
 A script can run a whole sequence (find, act, check, act again) in one process: fewer model round trips,
 and checks happen right before the action that depends on them.
 
-connect() uses the elevated server started by `ok-use setup` (scripts then reach admin apps and run admin
-commands, like the MCP tools). Without it, or with connect(local=True), the tools run in this process with
-the script's own privileges.
+connect() uses the elevated server when the user chose `ok-use setup --admin full` (scripts then reach admin
+apps and run admin commands, like the MCP tools). Otherwise, or with connect(local=True), the tools run in
+this process with the script's own privileges, and run_command(admin=True) follows the user's admin choice.
 """
 from __future__ import annotations
 
@@ -53,10 +53,14 @@ class Client:
     # -- transport ----------------------------------------------------------------------
     @staticmethod
     def _elevated_server(required: bool):
-        from . import task, win32
+        from . import admin, task, win32
         from .bridge import live_server, start_server
         if win32.is_admin():
             return None  # already elevated: in-process is equivalent and faster
+        if admin.mode() != 'full':
+            if required:
+                raise RuntimeError('the user did not give ok-use full admin rights (ok-use setup --admin full)')
+            return None
         info = live_server()
         if info and info.get('elevated'):
             return info

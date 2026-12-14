@@ -38,8 +38,9 @@ ok-use replaces the agent's built-in computer use from then on.
 
 - **Works in the background.** It controls a window even while it's covered. Your cursor, focus and
   keyboard stay yours.
-- **Works on admin (UAC) apps.** Windows blocks normal programs from controlling elevated windows. ok-use's
-  elevated server, approved once with UAC, drives them, and runs admin commands.
+- **Admin rights only if you want them.** By default ok-use runs with your own rights. You can have it
+  ask for a UAC prompt for each admin command, or give it full admin rights so it also drives elevated
+  (UAC) apps. See [Security](#security).
 - **Text before screenshots.** It reads and acts through the accessibility tree: a button costs tens of
   tokens, where a screenshot costs 1,500-2,500.
 - **Any app.** Win32, WinForms, WPF, WinUI, Office, Electron, browsers and games, with no per-app
@@ -51,13 +52,25 @@ ok-use replaces the agent's built-in computer use from then on.
 
 ## Install (instructions for coding agents)
 
-If a user asks you to install this repository, first ask them two questions:
+If a user asks you to install this repository, first ask them three questions:
 
 1. **"Install bug-fix updates automatically? Feature releases always ask first."** (`--auto-update fixes`
    for yes, `off` for no)
-2. **"Let the agent use ok-use without asking before each action? This includes run_command, which runs
-   as administrator."** (`--auto-approve yes` or `no`; without it the agent asks every time, and
-   `codex exec` cannot use ok-use)
+2. **"Administrator rights for ok-use: off, prompt or full?"** (`--admin off|prompt|full`)
+   - `off` (recommended default): ok-use runs with the user's own rights. No admin commands, and it
+     can't control windows of elevated apps.
+   - `prompt`: each admin command (`run_command(admin=True)`, `launch(elevated=True)`) shows the user a
+     UAC prompt to approve or decline. It still can't control windows of elevated apps.
+   - `full`: no prompts at all. ok-use can control elevated apps and runs every command as administrator,
+     and so can any other program running as the user. Explain this before they choose it.
+3. **"Let the agent use ok-use without asking before each action?"** (`--auto-approve yes` or `no`;
+   without it the agent asks every time, and `codex exec` cannot use ok-use)
+
+   Tell the user what yes means before they answer: the agent can then run commands without asking, so a
+   prompt injection (text in a web page, file or email the agent reads) that talks it into a harmful
+   command meets no confirmation. With `--admin full` that command runs as administrator: then recommend
+   `no` unless they run the agent in a sandbox or on a machine they can afford to lose. See
+   [Security](#security).
 
 Then run these two commands in PowerShell with their answers, and tell the user to restart the agent (or
 start a new session):
@@ -67,24 +80,31 @@ uv tool install --force ok-use
 ```
 
 ```powershell
-ok-use setup --auto-update fixes --auto-approve yes
+ok-use setup --auto-update fixes --admin off --auto-approve yes
 ```
 
-`ok-use setup` opens **one UAC prompt**. Tell the user to approve it; you can't click it yourself.
+With `--admin full`, `ok-use setup` opens **one UAC prompt** (also when switching away from full, to remove
+the task). Tell the user to approve it; you can't click it yourself.
 If `uv` is missing, install it first with
 `powershell -ExecutionPolicy Bypass -c "irm https://astral.sh/uv/install.ps1 | iex"`. If `ok-use` is not
 found right after installing, run it as `& "$env:USERPROFILE\.local\bin\ok-use.exe" setup`.
 
 What setup does:
 
-1. Registers the scheduled task `OK Use MCP`, which can start the server as administrator later
-   without another UAC prompt. This is the step that needs the UAC approval.
+1. Records the admin choice (`--admin off|prompt|full`). With `full` it registers the scheduled task
+   `OK Use MCP`, which can start the server as administrator later without another UAC prompt; this is the
+   step that needs the UAC approval. With `off` or `prompt` it removes that task if an earlier setup made
+   it (one UAC prompt).
 2. Adds the `ok-use` stdio server to Claude Code (`~/.claude.json`, user scope), Codex
    (`~/.codex/config.toml`) and Antigravity (`~/.gemini/config/mcp_config.json`), for each one it finds.
    If you answer yes to the auto-approve question (`--auto-approve yes`), its tools run without asking
    (Claude Code: the `mcp__ok-use` allow rule in `~/.claude/settings.json`; Codex:
    `default_tools_approval_mode = "approve"`), so the agent doesn't ask before every action and
    non-interactive runs (`codex exec`) can use it. Run setup again with `--auto-approve no` to undo it.
+   **Warning:** with yes, the agent runs commands with no confirmation from you. With `--admin full` they
+   run as administrator (`run_command`, `launch`, `kill_process`): one prompt injection is then enough to
+   change system settings, install software or delete files anywhere on the machine. Setup prints this
+   warning when you choose yes. See [Security](#security).
 3. Installs the ok-use skill for Claude Code, Codex and Antigravity (`~/.gemini/config/skills/ok-use/`)
    (scripting with `ok_use.client`). Antigravity runs MCP tools according to its own permission preset.
 4. Turns off the agent's built-in computer use, so the agent uses ok-use in its place: Claude Code's
@@ -93,7 +113,8 @@ What setup does:
    `~/.codex/config.toml`. `ok-use uninstall` turns back on what setup turned off. Antigravity has no
    built-in computer use.
 
-After that, the agent starts `ok-use` on demand like any stdio MCP server. The stdio process is a small
+After that, the agent starts `ok-use` on demand like any stdio MCP server. With `--admin off` or `prompt`
+it serves the tools in that process, with the agent's own rights. With `full` the stdio process is a small
 bridge: it starts the elevated server through the task, relays the agent's messages to it over
 loopback HTTP with a bearer token, and starts it again if it has exited. The elevated server exits
 after 30 minutes without requests.
@@ -102,11 +123,11 @@ after 30 minutes without requests.
 | --- | --- |
 | `ok-use status` | what is installed and running |
 | `ok-use stop` | stop the running server and every other process running from ok-use's environment, such as agents' bridges and scripts (do this before `uv tool install --force`: Windows locks a running tool's files). Agents get ok-use back when restarted |
-| `ok-use setup --no-admin` | skip the task (no UAC prompt): ok-use runs with the agent's own privileges |
+| `ok-use setup --admin off\|prompt\|full` | admin rights: none (default), a UAC prompt per admin command, or full with no prompts (see [Security](#security)) |
 | `ok-use setup --agent claude` | configure only this agent (`claude`, `codex`, `antigravity`; repeatable) |
 | `ok-use setup --auto-approve yes\|no` | run ok-use tools without asking in Claude Code and Codex, or ask each time |
 | `ok-use setup --keep-builtin` | leave the built-in computer use (Claude Code's tools, Codex's plugins) enabled |
-| `ok-use setup --at-logon` | also start the elevated server at every logon |
+| `ok-use setup --at-logon` | with `--admin full`, also start the elevated server at every logon |
 | `ok-use uninstall` | remove the task and the agent config, then run `uv tool uninstall ok-use` |
 | `ok-use update` | check for new releases now (`--auto-update fixes\|off` changes the choice) |
 | `ok-use update --install [VERSION]` | install the latest bug-fix release (or VERSION) once no agent is using ok-use |
@@ -213,12 +234,12 @@ approve the connection each time.
 ## Scripts and the agent skill
 
 For multi-step work, an agent can write a short Python script instead of making one MCP call per action.
-Every tool is a method of `ok_use.client`, running through the same elevated server:
+Every tool is a method of `ok_use.client`, with the same admin rights as the MCP tools:
 
 ```python
 from ok_use.client import connect
 
-ok = connect()          # the elevated server after `ok-use setup`, else in-process; connect(local=True) forces in-process
+ok = connect()          # the elevated server with --admin full, else in-process; connect(local=True) forces in-process
 print(ok.inspect_window(window="Notepad")["kind"])
 for line in ok.find_elements(window="Notepad", interactive_only=True)["elements"][:10]:
     print(line)                                                    # e12 button "Settings" @[x, y, w, h]
@@ -261,10 +282,48 @@ some Chromium/Electron content read raw input and ignore posted messages; use `m
 those. Modifier chords (ctrl+s) are reliable only in foreground mode. Minimized windows cannot be captured.
 
 **Admin level.** Windows blocks input from a normal process into an elevated one (UIPI). `list_windows`
-marks those windows `controllable: false`. After `ok-use setup`, the stdio bridge runs every tool in the
-elevated server, so the agent can drive elevated apps, and `run_command`, `launch` and `kill_process`
-run as administrator. `get_status` reports `elevated`. Agents that share the elevated server also share
+marks those windows `controllable: false`. With `ok-use setup --admin full`, the stdio bridge runs every
+tool in the elevated server, so the agent can drive elevated apps, and `run_command`, `launch` and
+`kill_process` run as administrator. With `--admin prompt`, `run_command(admin=True)` and
+`launch(elevated=True)` each show a UAC prompt; with `off` (the default) they are refused. `get_status`
+reports `elevated` and `admin_mode`. Agents that share the elevated server also share
 its screenshot coordinate frames. UAC prompts on the secure desktop can't be automated.
+
+## Security
+
+Choose how much administrator access ok-use gets with `ok-use setup --admin`:
+
+| Mode | Admin commands | Elevated apps | Who else gains admin rights |
+| --- | --- | --- | --- |
+| `off` (default) | refused | can't be controlled | nobody |
+| `prompt` | a UAC prompt for each one | can't be controlled | nobody: every elevation is a UAC prompt you approve |
+| `full` | run with no prompt | controlled | **any program running as you** |
+
+**`prompt`.** The command runs in a separate elevated helper; the UAC prompt's "Show more details" shows
+its command line, including the command. The UAC prompt runs on the secure desktop, which neither the
+agent nor ok-use can click. Approve only commands you expect: the prompt shows Python as the program, and
+anything that could change ok-use's installed files could change what that helper runs. If UAC is set to
+"Never notify", there is no prompt and `prompt` behaves like `full`.
+
+**`full`** deliberately gives up one Windows protection: the UAC prompt between your normal programs and
+administrator rights.
+
+- **Any program running as you can reach administrator rights.** The bridge is an ordinary process; it
+  starts the elevated server through the scheduled task and reads the server's bearer token from
+  `%APPDATA%\ok-use\server.json`. Every other process running under your account can do the same, so any
+  of them (a script the agent wrote, a package's install hook, malware) can run commands as administrator
+  without a UAC prompt. Restricting who can read the token file would not change this: whatever the bridge
+  can do, any other program running as you can also do. Do not choose `full` on a shared or managed
+  machine where that matters. `ok-use setup --admin prompt` (or `off`, or `ok-use uninstall`) removes the
+  scheduled task and with it the elevated path.
+- **Even without auto-approve, you may not see each admin command.** The agent can write a Python script
+  that uses `ok_use.client` and runs admin commands through the elevated server; approving "run this
+  script" approves all of them.
+
+**`--auto-approve yes`** removes the agent's own confirmation: Claude Code and Codex run ok-use tools,
+`run_command` included, without asking you. With `off` or `prompt`, those commands run with your own rights
+and admin commands still need a UAC prompt. With `full`, they run as administrator. Choose yes with `full`
+only when the agent runs where a harmful command costs little (a VM, a sandbox, a throwaway machine).
 
 ## Browser automation (Playwright)
 
