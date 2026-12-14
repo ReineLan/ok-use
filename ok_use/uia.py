@@ -62,6 +62,7 @@ ACTIONS = ('invoke', 'toggle', 'select', 'expand', 'collapse', 'set_value', 'scr
 
 
 POPUP_MAX = 3  # owned popups searched along with a window
+QT_COMBO_MAX_ROWS = 1000  # rows walked with the arrow keys before giving up
 
 
 class UiaError(RuntimeError):
@@ -438,6 +439,14 @@ class Uia:
                     w.set_edit_text(target, str(value))
                     self._wait_value(lambda: w.control_text(target, self._readback_limit(value)), str(value))
                     return 'WM_SETTEXT'
+        if action == 'select' and value is None and not own and el.CurrentFrameworkId == 'Qt':
+            # An item of an open Qt combo list: selecting it only highlights it, and its default action
+            # ("Double Click") changes nothing. Pick it on its combo box instead.
+            combo = self._qt_combo_of(el)
+            if combo is not None:
+                found = self._msaa_object(combo, top)
+                if found:
+                    return self._qt_combo(combo, *found, self._value(el.CurrentName) or '', top)
         if action == 'select' and value is None and not own:
             listbox = self._listbox_under(el, top)
             if listbox:
@@ -488,9 +497,117 @@ class Uia:
                 return 'already ' + action + 'd'
             acc.accDoDefaultAction(child)
             self._wait_value(lambda: el.GetCurrentPropertyValue(P_EXPAND), expected)
+            if expected:
+                self._lower_qt_popups(el, top)
             return 'MSAA accDoDefaultAction'
         acc.accDoDefaultAction(child)
+        if el.CurrentControlType == ROLES['combobox'] and el.GetCurrentPropertyValue(P_HAS_EXPAND):
+            self._lower_qt_popups(el, top)  # invoking a combo box opens its list
         return 'MSAA accDoDefaultAction'
+
+    @staticmethod
+    def _lower_qt_popups(el, top: int, timeout: float = 0.5):
+        """A Qt list opened in a covered window must not stay above the user's app. Qt shows it after the
+        MSAA action returns, so wait for it briefly."""
+        if el.CurrentFrameworkId != 'Qt':
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            popups = w.qt_popups(top)
+            if popups or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        for popup in popups:
+            w.keep_behind_foreground(popup, top)
+
+    def _qt_combo_of(self, el):
+        """The combo box whose open list contains this list item, or None."""
+        if el.CurrentControlType != ROLES['listitem']:
+            return None
+        walker = self.worker.auto.ControlViewWalker
+        node = el
+        for _ in range(4):
+            node = walker.GetParentElement(node)
+            if not node:
+                return None
+            if node.CurrentControlType == ROLES['combobox']:
+                return node
+        return None
+
+    def _qt_combo(self, el, acc, child, text: str, top: int) -> str:
+        """Pick a Qt combo box item in the background, as a keyboard user does: open the list, move the
+        current row with arrow keys and commit it with Enter. Qt ignores put_accValue on a combo box, and
+        selecting an item element only highlights it: the combo box kept its value."""
+        if acc.accValue(child) == text:
+            return 'already selected'
+        opened = el.GetCurrentPropertyValue(P_EXPAND) != 1
+        if opened:
+            acc.accDoDefaultAction(child)  # "Press": opens the list without activating the window
+            self._wait_value(lambda: el.GetCurrentPropertyValue(P_EXPAND), 1,
+                             error='the combo box list did not open')
+            self._lower_qt_popups(el, top)
+        popup = 0
+        try:
+            cond = self.worker.auto.CreatePropertyCondition(P_CONTROLTYPE, ROLES['listitem'])
+
+            def items():  # Qt exposes only the rows in view: read them again after every move
+                found = el.FindAll(SCOPE_DESCENDANTS, cond)
+                return [found.GetElement(i) for i in range(found.Length if found else 0)]
+
+            def names():
+                return [self._value(item.CurrentName) or '' for item in items()]
+
+            def current():  # the highlighted row, (name, top edge): its top changes when rows repeat a name
+                for item in items():
+                    if item.GetCurrentPropertyValue(P_SELECTED):
+                        return self._value(item.CurrentName) or '', item.CurrentBoundingRectangle.top
+                return None
+
+            visible = names()
+            if visible.count(text) > 1:
+                raise UiaError(f'this combo box has {visible.count(text)} items named {text!r}; '
+                               'pick by position with the keyboard instead')
+            for item in items():
+                if (self._value(item.CurrentName) or '') == text and \
+                        item.GetCurrentPropertyValue(P_ENABLED) is False:
+                    raise UiaError(f'the item {text!r} is disabled')
+            popups = w.qt_popups(top)
+            if len(popups) != 1:
+                raise NoBackgroundPath(f'expected one open Qt list window, found {len(popups)}')
+            popup = popups[0]
+
+            def press(vk):
+                w.post(popup, w.WM_KEYDOWN, vk, w.key_lparam(vk, False))
+                w.post(popup, w.WM_KEYUP, vk, w.key_lparam(vk, True))
+
+            # The highlight can differ from the row Enter commits (selecting an item element only moves the
+            # highlight). Home moves both to the first row; each Down then moves both to the next one.
+            before = current()
+            press(0x24)  # VK_HOME
+            try:
+                self._wait_value(lambda: current() != before, True, timeout=0.4)
+            except NoBackgroundPath:
+                pass  # it was already on the first row
+            for _ in range(QT_COMBO_MAX_ROWS):
+                row = current()
+                if row is not None and row[0] == text:
+                    break
+                press(0x28)  # VK_DOWN
+                try:
+                    self._wait_value(lambda: current() != row, True)
+                except NoBackgroundPath:
+                    raise UiaError(f'the combo box has no enabled item {text!r}; items in view: '
+                                   f'{visible[:30]}') from None
+            else:
+                raise NoBackgroundPath(f'did not reach {text!r} within {QT_COMBO_MAX_ROWS} items')
+            press(0x0D)  # VK_RETURN commits the current row and closes the list
+            self._wait_value(lambda: acc.accValue(child), text)
+        except BaseException:
+            if opened and popup and w.is_window(popup) and w.user32.IsWindowVisible(popup):
+                w.post(popup, w.WM_KEYDOWN, 0x1B, w.key_lparam(0x1B, False))  # Esc: close the list unchanged
+                w.post(popup, w.WM_KEYUP, 0x1B, w.key_lparam(0x1B, True))
+            raise
+        return 'Qt combo list keys'
 
     @staticmethod
     def _readback_limit(value) -> int:
@@ -550,6 +667,8 @@ class Uia:
             return False
 
     def _msaa_combo(self, el, acc, child, text, top):
+        if el.CurrentFrameworkId == 'Qt':
+            return self._qt_combo(el, acc, child, text, top)
         if el.CurrentFrameworkId != 'Chrome':
             # WPF and others: closed items are not in the tree and their MSAA combo has no value
             # (accValue raised "Member not found").

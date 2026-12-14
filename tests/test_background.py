@@ -274,3 +274,77 @@ class Popups(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class QtCombo(unittest.TestCase):
+    """A fake Qt combo box list: keys posted to the popup move the current row; Enter commits it."""
+
+    def setUp(self):
+        from ok_use.uia import P_ENABLED, P_EXPAND
+        self.names = [f'Item {i}' for i in range(1, 8)]
+        self.view = 3  # rows in view, as Qt exposes only those
+        self.state = {'value': 'Item 2', 'current': 1, 'highlight': 5, 'expanded': False, 'top': 0}
+        s = self.state
+
+        def item(i):
+            return SimpleNamespace(CurrentName=self.names[i], CurrentBoundingRectangle=SimpleNamespace(top=i - s['top']),
+                                   GetCurrentPropertyValue=lambda p, i=i: {P_SELECTED: s['highlight'] == i,
+                                                                           P_ENABLED: True}.get(p))
+
+        def find_all(scope, cond):
+            rows = list(range(s['top'], min(len(self.names), s['top'] + self.view))) if s['expanded'] else []
+            return SimpleNamespace(Length=len(rows), GetElement=lambda k: item(rows[k]))
+
+        self.el = SimpleNamespace(CurrentFrameworkId='Qt', CurrentControlType=ROLES['combobox'], FindAll=find_all,
+                                  GetCurrentPropertyValue=lambda p: {P_EXPAND: int(s['expanded'])}.get(p))
+        self.acc = Mock()
+        self.acc.accValue.side_effect = lambda c: s['value']
+        self.acc.accDoDefaultAction.side_effect = lambda c: s.update(expanded=True)
+        self.uia = Uia(Mock())
+        self.uia.worker = SimpleNamespace(auto=Mock())
+        self.uia._lower_qt_popups = Mock()
+
+        def post(hwnd, msg, vk, lp):
+            if msg != 0x100:
+                return
+            if vk == 0x24:
+                s['current'] = 0
+            elif vk == 0x28:
+                s['current'] = min(len(self.names) - 1, s['current'] + 1)
+            elif vk == 0x0D:
+                s.update(value=self.names[s['current']], expanded=False)
+                return
+            elif vk == 0x1B:
+                s['expanded'] = False
+                return
+            s['highlight'] = s['current']
+            s['top'] = min(max(s['top'], s['current'] - self.view + 1), s['current'])
+
+        patcher = patch.multiple('ok_use.uia.w', qt_popups=Mock(return_value=[99]), post=Mock(side_effect=post),
+                                 is_window=Mock(return_value=True))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_select_value_commits_rows_out_of_view(self):
+        with patch('ok_use.uia.time.sleep'):
+            self.assertEqual(self.uia._msaa_combo(self.el, self.acc, 0, 'Item 6', 7), 'Qt combo list keys')
+        self.assertEqual(self.state['value'], 'Item 6')
+        self.uia._lower_qt_popups.assert_called_once_with(self.el, 7)
+
+    def test_stale_highlight_does_not_commit_the_wrong_row(self):
+        # The highlight already shows the target, but Enter would commit the current row (Item 2).
+        with patch('ok_use.uia.time.sleep'):
+            self.uia._qt_combo(self.el, self.acc, 0, 'Item 6', 7)
+        self.assertEqual(self.state['value'], 'Item 6')
+
+    def test_missing_item_closes_the_list_unchanged(self):
+        with patch('ok_use.uia.time.sleep'), patch('ok_use.uia.w.user32') as user32:
+            user32.IsWindowVisible.return_value = True
+            with self.assertRaises(UiaError):
+                self.uia._qt_combo(self.el, self.acc, 0, 'Item 99', 7)
+        self.assertEqual(self.state['value'], 'Item 2')
+        self.assertFalse(self.state['expanded'])
+
+    def test_current_value_needs_no_keys(self):
+        self.assertEqual(self.uia._qt_combo(self.el, self.acc, 0, 'Item 2', 7), 'already selected')
+        self.acc.accDoDefaultAction.assert_not_called()

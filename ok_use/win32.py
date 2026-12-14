@@ -458,6 +458,32 @@ def is_topmost(hwnd) -> bool:
     return bool(user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
 
 
+GW_HWNDPREV = 3
+
+
+def keep_behind_foreground(popup, window) -> bool:
+    """Put a popup the background window opened directly above that window instead of above every app.
+
+    Qt shows combo box lists and menus as unowned topmost windows, so a list opened in a covered window
+    appeared on top of the user's app. Nothing changes while `window` is the foreground window."""
+    window = user32.GetAncestor(window, GA_ROOT) or window
+    if not popup or foreground_window() == window:
+        return False
+    above = user32.GetWindow(window, GW_HWNDPREV)
+    if above == popup:
+        return False
+    # Placed after a non-topmost window, a topmost window loses its topmost status.
+    after = HWND_NOTOPMOST if not above or is_topmost(above) else HWND(above)
+    return bool(user32.SetWindowPos(popup, after, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE))
+
+
+def qt_popups(window) -> list[int]:
+    """Visible Qt popup windows (combo box lists, menus) of the thread that owns `window`. Qt does not make
+    them owned windows, so owned_popups misses them."""
+    tid = window_pid(window)[1]
+    return [h for h in enum_windows() if window_pid(h)[1] == tid and 'QWindowPopup' in class_name(h)]
+
+
 def post(hwnd, msg: int, wparam: int = 0, lparam: int = 0):
     _check(user32.PostMessageW(hwnd, msg, wparam, lparam), 'PostMessage')
 
