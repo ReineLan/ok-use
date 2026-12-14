@@ -143,8 +143,10 @@ def build_server(desktop=None):
     @tool()
     def list_windows(query: str | None = None, include_hidden: bool = False) -> dict:
         """Top-level windows in z-order (topmost first): hwnd, title, class, pid, process, rect, client,
-        state, elevated/integrity and whether this server can control it. query filters by title,
-        process or class name."""
+        state, elevated/integrity and whether this server can control it. `cloaked` is the DWM cloak state
+        (0 none, null unknown); `other_virtual_desktop` marks a window on another virtual desktop, which still
+        reports visible: Chromium apps there can give stale screenshots. query filters by title, process or
+        class name."""
         return {'windows': desk.list_windows(query, include_hidden)}
 
     @tool()

@@ -286,6 +286,32 @@ def is_cloaked(hwnd) -> bool:
     return dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(v), 4) == 0 and bool(v.value)
 
 
+DWM_CLOAKED_SHELL = 2  # the shell hides it: on another virtual desktop (or a suspended UWP app)
+
+
+def cloak_state(hwnd) -> int | None:
+    """DWMWA_CLOAKED bits (0 = not cloaked; 1 app, 2 shell, 4 inherited), or None when unknown: a destroyed
+    window or a failed query is never reported as uncloaked."""
+    if not user32.IsWindow(hwnd):
+        return None
+    v = DWORD()
+    if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(v), 4) != 0:
+        return None
+    return int(v.value)
+
+
+CLOAKED_NOTE = ('This window is on another virtual desktop (cloaked by the shell), though it reports visible and '
+                'not minimized. There, Chromium and Electron apps stop drawing and update their accessibility '
+                'tree late: a screenshot can be an old frame, web content can be missing from find_elements, and '
+                'a changed title bar does not prove the page changed. Check results by reading state, or ask the '
+                'user to move the window to the current desktop.')
+
+
+def cloaked_note(hwnd) -> str | None:
+    bits = cloak_state(hwnd)
+    return CLOAKED_NOTE if bits and bits & DWM_CLOAKED_SHELL else None
+
+
 def window_rect(hwnd) -> tuple[int, int, int, int]:
     """Visible frame bounds (without the invisible resize borders) as left, top, width, height."""
     r = RECT()

@@ -103,7 +103,10 @@ class Desktop:
             'visible': bool(w.user32.IsWindowVisible(hwnd)), 'minimized': bool(w.user32.IsIconic(hwnd)),
             'maximized': bool(w.user32.IsZoomed(hwnd)), 'foreground': w.foreground_window() == hwnd,
             'topmost': w.is_topmost(hwnd), 'elevated': token['elevated'], 'integrity': token['integrity'],
+            'cloaked': w.cloak_state(hwnd),
         }
+        if info['cloaked'] and info['cloaked'] & w.DWM_CLOAKED_SHELL:
+            info['other_virtual_desktop'] = True
         try:
             info['client'] = list(w.client_rect(hwnd))
         except w.WinError:
@@ -224,6 +227,9 @@ class Desktop:
                                       'this frame. screenshot(window=<popup window>) or find_elements to see them.')
                 if w.modal_popup(hwnd):
                     info['popup_note'] += ' The window is blocked by a modal popup.'
+            note = w.cloaked_note(hwnd)
+            if note:
+                info['cloaked_note'] = note
             f = w.window_dpi_factor(hwnd)
             if abs(f - 1) > 0.01:
                 info['dpi_virtualized'] = f'DPI-unaware window: real_size is its logical size ({round(1 / f, 2)}x on screen)'
@@ -463,7 +469,15 @@ class Desktop:
                 for _ in range(int(amount)):
                     step = 120 if delta > 0 else -120
                     _post(target, w.WM_MOUSEWHEEL if vertical else w.WM_MOUSEHWHEEL, (step & 0xFFFF) << 16, lp)
-                return {'mode': mode, 'control': target}
+                out = {'mode': mode, 'control': target}
+                if w.class_name(hwnd).startswith('Chrome_WidgetWin'):
+                    # Chromium ignores posted wheel messages: the call "succeeds" and nothing moves (issue #5)
+                    out['note'] = ('Chromium-based windows (browsers, Electron apps) usually ignore background wheel '
+                                   'messages, so the page may not have scrolled. Check with a screenshot or '
+                                   'element_text; to scroll in the background use key(keys="pagedown" | "pageup" | '
+                                   '"down" | "up", mode="background"), which scrolls the focused page or pane; or '
+                                   'use mode="foreground".')
+                return out
             self._prepare_foreground(hwnd)
             if x is not None and y is not None:
                 _move_and_hover(*self._screen_point(hwnd, x, y))

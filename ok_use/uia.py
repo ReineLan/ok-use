@@ -38,6 +38,12 @@ ROLES = {
     'separator': 50038, 'semanticzoom': 50039, 'appbar': 50040,
 }
 ROLE_NAMES = {v: k for k, v in ROLES.items() if k != 'link'}
+RANGE_ROLES = {'slider', 'progressbar', 'scrollbar', 'spinner'}
+# find_elements with at most this many results may be showing only the title bar (system menu, minimize,
+# maximize, close): then check for classic child controls that UIA missed (issue #6)
+TITLEBAR_ONLY = 5
+NATIVE_CLASSES = ('edit', 'button', 'static', 'combobox', 'listbox', 'syslistview32', 'systreeview32',
+                  'richedit', 'msctls_', 'windowsforms')
 INTERACTIVE = {50000, 50002, 50003, 50004, 50005, 50007, 50011, 50013, 50015, 50016, 50019, 50024, 50029,
                50031, 50030}
 
@@ -169,11 +175,14 @@ class Uia:
         if rect.right > rect.left and rect.bottom > rect.top:
             parts.append('@' + str(self.desk.screen_rect_to_frame(hwnd, rect.left, rect.top, rect.right, rect.bottom)))
         value = g(P_VALUE) if g(P_HAS_VALUE) else None
-        if value:
+        number = g(P_RANGE_VALUE) if g(P_HAS_RANGE) else None
+        # A slider's number is its value: Chromium's text value can stay at the initial value after the slider
+        # moves (issue #4), so the number wins for slider-like roles and whenever there is no text.
+        if number is not None and (role in RANGE_ROLES or not value):
+            parts.append(f'value={number:g}')
+        elif value:
             value = str(value).replace('\n', ' ')
             parts.append('value="' + (value if len(value) <= 60 else value[:57] + '...') + '"')
-        elif g(P_HAS_RANGE) and g(P_RANGE_VALUE) is not None:
-            parts.append(f'value={g(P_RANGE_VALUE):g}')
         toggle = g(P_TOGGLE) if g(P_HAS_TOGGLE) else None
         if toggle in (0, 1, 2):
             parts.append(('off', 'on', 'mixed')[toggle])
@@ -278,10 +287,29 @@ class Uia:
                  'popups are open on top of this window. ') +
                 'Popup element ids work with element_action and element_text; their rects are in each popup\'s '
                 'own frame (screenshot(window=<popup window>) before clicking by coordinates).')
-        if not lines and not popups and not (name or role or automation_id or within):
+        unfiltered = not (name or role or automation_id or within)
+        native = self._native_controls(top) if unfiltered and matched <= TITLEBAR_ONLY else 0
+        if native > matched:
+            result['hint'] = (f'The accessibility tree shows little, but the window has {native} classic Win32 '
+                              'controls: list_controls(window=...) lists them, and their handles work as `control` '
+                              'with set_text, type_text and key. A posted message only proves delivery: read the '
+                              'control or app state back to confirm the action took effect.')
+        elif not lines and not popups and unfiltered:
             result['hint'] = ('This window exposes no accessibility elements (a game, a custom-drawn or '
                               'GPU-rendered app): use screenshot with click/key/type_text.')
+        note = None if within else w.cloaked_note(top)
+        if note:
+            result['cloaked_note'] = note
         return result
+
+    def _native_controls(self, hwnd: int) -> int:
+        """How many visible standard Win32 controls (edit, button, list, ...) the window has as children."""
+        try:
+            children = w.enum_children(hwnd)[:300]
+        except Exception:  # noqa: BLE001
+            return 0
+        return sum(1 for c in children if w.user32.IsWindowVisible(c)
+                   and any(k in w.class_name(c).lower() for k in NATIVE_CLASSES))
 
     # -- act ----------------------------------------------------------------------------
     def act(self, element: str, action: str, value: str | float | None = None,

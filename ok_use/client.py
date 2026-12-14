@@ -147,7 +147,10 @@ class Client:
         if tool.startswith('_'):
             raise AttributeError(tool)
 
-        def method(path: str | Path | None = None, **args):
+        def method(*positional, path: str | Path | None = None, **args):
+            if positional:  # a positional argument once became `path` and silently dropped a filter (issue #2)
+                raise TypeError(f'{tool}() takes keyword arguments only (name=value); '
+                                f'got {len(positional)} positional')
             return self.call(tool, path=path, **args)
         method.__name__ = tool
         return method
