@@ -68,8 +68,11 @@ then show only its client area, even when it is covered.
 MODE for click/key/type_text/scroll with a window: "background" (default) posts messages without moving the \
 cursor. Apps can still activate themselves. Check foreground_changed on clicks. "foreground" focuses the \
 window and sends real input. Background input works for most \
-classic Win32/WinForms/WPF apps but games and Chromium content often ignore it: if an action has no visible \
-effect, retry with mode="foreground". drag uses real input by default.
+classic Win32/WinForms/WPF apps but games and Chromium content often ignore it. For Chromium, Electron, \
+WebView2 and Tauri windows, press buttons and links with find_elements + element_action first: it works in \
+the background. Use mode="foreground" only when that fails or an action has no visible effect. Foreground \
+actions on a window return focus and the cursor to the user's window afterwards; pass keep_focus=True only \
+when the app must stay in front (games). drag uses real input by default.
 TEXT ENTRY. To put more than a few words into a field or editor (several lines, a path, a form value), set it in \
 one step: element_action(action="set_value", value=...) on the field from find_elements, or set_text(window=...) \
 on a native edit control. For Chromium fields use set_value. Then check once with element_text. \
@@ -234,18 +237,21 @@ def build_server(desktop=None):
     # -- mouse -------------------------------------------------------------------------
     @tool()
     def click(x: float | None = None, y: float | None = None, button: str = 'left', clicks: int = 1,
-              window: Window = None, mode: str = 'auto', modifiers: str | None = None) -> dict:
+              window: Window = None, mode: str = 'auto', modifiers: str | None = None,
+              keep_focus: bool = False) -> dict:
         """Click at (x, y) in the target's frame (screen mode: current cursor position when omitted).
         button: left | right | middle. clicks: 2 = double click. modifiers e.g. "ctrl" or "shift+ctrl".
         Background clicks report foreground_changed if a switch is observed. Check before repeating.
         With real input the cursor hovers briefly before the press and the button stays down 0.05 s,
-        so apps that poll the mouse each frame (games) see the click."""
-        return desk.click(x, y, button, clicks, window, mode, modifiers)
+        so apps that poll the mouse each frame (games) see the click.
+        A foreground action on a window gives focus and the cursor back to the user's window afterwards (focus_restored in the result); keep_focus=True leaves the window in front, for games that pause or minimize when they lose focus."""
+        return desk.click(x, y, button, clicks, window, mode, modifiers, keep_focus)
 
     @tool()
-    def double_click(x: float, y: float, window: Window = None, mode: str = 'auto') -> dict:
-        """Double left click at (x, y)."""
-        return desk.click(x, y, 'left', 2, window, mode)
+    def double_click(x: float, y: float, window: Window = None, mode: str = 'auto',
+                     keep_focus: bool = False) -> dict:
+        """Double left click at (x, y). keep_focus as for click."""
+        return desk.click(x, y, 'left', 2, window, mode, keep_focus=keep_focus)
 
     @tool()
     def mouse_move(x: float, y: float, window: Window = None, mode: str = 'auto') -> dict:
@@ -266,7 +272,8 @@ def build_server(desktop=None):
 
     @tool()
     def drag(start_x: float, start_y: float, x: float, y: float, button: str = 'left', window: Window = None,
-             mode: str = 'auto', duration: float = 0.6, modifiers: str | None = None, hold: float = 0.15) -> dict:
+             mode: str = 'auto', duration: float = 0.6, modifiers: str | None = None, hold: float = 0.15,
+             keep_focus: bool = False) -> dict:
         """Press at (start_x, start_y), hold `hold` seconds, glide to (x, y) over `duration` seconds,
         hover there briefly and release. modifiers (e.g. "ctrl" to copy, "shift") are held throughout.
         mode="auto" uses real input even with `window` (focuses it and moves the cursor), because drag
@@ -274,36 +281,39 @@ def build_server(desktop=None):
         posts the drag to the control under the start point without touching the real mouse; it works
         only where the app reads the button from the message itself (many games and custom-drawn views)
         and fails or stops early where it captures the mouse or checks the real button (common-control
-        sliders, scroll bars, Tk, WinUI, Explorer). Check with a screenshot. For multi-stage drags use mouse_down, mouse_move (repeatable) and mouse_up."""
-        return desk.drag(start_x, start_y, x, y, button, window, mode, duration, modifiers, hold)
+        sliders, scroll bars, Tk, WinUI, Explorer). Check with a screenshot. For multi-stage drags use mouse_down, mouse_move (repeatable) and mouse_up.
+        keep_focus as for click."""
+        return desk.drag(start_x, start_y, x, y, button, window, mode, duration, modifiers, hold, keep_focus)
 
     @tool()
     def scroll(x: float | None = None, y: float | None = None, direction: str = 'down', amount: int = 3,
-               window: Window = None, mode: str = 'auto') -> dict:
+               window: Window = None, mode: str = 'auto', keep_focus: bool = False) -> dict:
         """Scroll the wheel at (x, y): direction up | down | left | right, amount in notches (one wheel
-        event per notch)."""
-        return desk.scroll(x, y, direction, amount, window, mode)
+        event per notch). keep_focus as for click."""
+        return desk.scroll(x, y, direction, amount, window, mode, keep_focus)
 
     # -- keyboard ----------------------------------------------------------------------
     @tool()
-    def type_text(text: str, window: Window = None, mode: str = 'auto', control: int | None = None) -> dict:
+    def type_text(text: str, window: Window = None, mode: str = 'auto', control: int | None = None,
+                  keep_focus: bool = False) -> dict:
         """Type text as keystrokes (any Unicode; newlines press Enter) into the focused control, or into
         `control`. Background mode (the default with a window) posts keystrokes. On Chromium it accepts only
         one line of up to 256 UTF-16 units. chars counts attempted input and verified=False means delivery
         is unknown. To replace a web field use element_action(action="set_value", value=...) on the field.
         Real (foreground) typing goes as fast as the app takes it (~2 ms per character) in most apps; text
         boxes on the text services framework (Windows 11 Notepad, UWP/WinUI) need ~12 ms per character
-        ("paced" in the result). Check the result with element_text: background typing can be ignored."""
-        return desk.type_text(text, window, mode, control)
+        ("paced" in the result). Check the result with element_text: background typing can be ignored.
+        keep_focus as for click."""
+        return desk.type_text(text, window, mode, control, keep_focus)
 
     @tool()
     def key(keys: str, repeat: int = 1, hold: float = 0.0, window: Window = None, mode: str = 'auto',
-            control: int | None = None) -> dict:
+            control: int | None = None, keep_focus: bool = False) -> dict:
         """Press a key or chord: "enter", "ctrl+s", "alt+f4", "win+r", "shift+tab", "f5", "a".
         repeat presses it again; hold keeps it down for that many seconds. With real input (foreground)
         each press lasts at least 0.05 s and chord keys go down 20 ms apart, so apps that poll the
-        keyboard each frame (games) see it."""
-        return desk.key(keys, repeat, hold, window, mode, control)
+        keyboard each frame (games) see it. keep_focus as for click."""
+        return desk.key(keys, repeat, hold, window, mode, control, keep_focus)
 
     @tool()
     def set_text(text: str, window: str | int, control: int | None = None) -> dict:

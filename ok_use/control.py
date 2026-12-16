@@ -26,6 +26,7 @@ CHROMIUM_CLASSES = ('Chrome_WidgetWin', 'Chrome_RenderWidgetHost')
 # WM_CHAR posts one message per UTF-16 unit. Keep this path for short keystroke input only.
 CHROMIUM_POST_LIMIT = 256
 MODES = ('auto', 'background', 'foreground')
+RESTORE_DELAY = 0.1  # foreground input is asynchronous: let the app handle it before it loses focus
 INTEGRITY_RANK = {'untrusted': 0, 'low': 1, 'medium': 2, 'medium+': 2, 'high': 3, 'system': 4, 'protected': 5}
 
 
@@ -182,6 +183,32 @@ class Desktop:
             raise w.WinError(f'could not bring window {hwnd} to the foreground; try mode="background" or '
                              'window_action(action="focus")')
 
+    def _take_foreground(self, hwnd: int) -> tuple[int, tuple[int, int]]:
+        """Focus the target for real input. Returns the user's foreground window and cursor to give back."""
+        state = (w.foreground_window(), w.cursor_pos())
+        self._prepare_foreground(hwnd)
+        return state
+
+    @staticmethod
+    def _give_back(hwnd: int, state: tuple[int, tuple[int, int]], out: dict, keep_focus: bool) -> dict:
+        """After a foreground action on a window, return focus and the cursor to the user's window.
+
+        Skipped with keep_focus (games that pause or minimize when they lose focus), when the target
+        already had focus, and when the foreground has moved on to a third window: the user switched
+        apps, so never take it back from them."""
+        before, cursor = state
+        if keep_focus or not hwnd:
+            return out
+        root = w.user32.GetAncestor(hwnd, w.GA_ROOT) or hwnd
+        if not before or before == root or not w.is_window(before):
+            return out
+        time.sleep(RESTORE_DELAY)
+        if w.foreground_window() != root:
+            return out
+        out['focus_restored'] = bool(w.focus_window(before))
+        w.user32.SetCursorPos(*cursor)
+        return out
+
     # -- screenshots ----------------------------------------------------------------
     def screenshot(self, window=None, monitor: int | None = None, max_size: int = 1568, fmt: str = 'png',
                    method: str = 'auto') -> tuple[bytes, dict]:
@@ -264,7 +291,8 @@ class Desktop:
                                    'image_size': [img.width, img.height]}
 
     # -- mouse ------------------------------------------------------------------------
-    def click(self, x=None, y=None, button='left', clicks=1, window=None, mode='auto', modifiers=None) -> dict:
+    def click(self, x=None, y=None, button='left', clicks=1, window=None, mode='auto', modifiers=None,
+              keep_focus=False) -> dict:
         if button not in ('left', 'right', 'middle'):
             raise ValueError('button must be left, right or middle')
         hwnd = self.resolve(window)
@@ -287,7 +315,7 @@ class Desktop:
                 changes = _check_foreground(before)
                 return {'mode': mode, 'hwnd': hwnd, 'control': target, 'control_class': w.class_name(target),
                         'client_point': [cx, cy], **changes}
-            self._prepare_foreground(hwnd)
+            state = self._take_foreground(hwnd)
             if x is not None and y is not None:
                 _move_and_hover(*self._screen_point(hwnd, x, y))
             sx, sy = w.cursor_pos()
@@ -305,7 +333,7 @@ class Desktop:
                         time.sleep(0.04)
             finally:
                 w._send_inputs([w._key_input(vk, True) for vk in reversed(mods)])
-            return {'mode': mode, 'screen_point': [sx, sy]}
+            return self._give_back(hwnd, state, {'mode': mode, 'screen_point': [sx, sy]}, keep_focus)
 
     def mouse_move(self, x, y, window=None, mode='auto') -> dict:
         hwnd = self.resolve(window)
@@ -389,7 +417,7 @@ class Desktop:
             return {'mode': mode, 'screen_point': list(w.cursor_pos())}
 
     def drag(self, start_x, start_y, x, y, button='left', window=None, mode='auto', duration=0.6,
-             modifiers=None, hold=0.15) -> dict:
+             modifiers=None, hold=0.15, keep_focus=False) -> dict:
         """Press at the start point, move to the end point and release.
 
         auto mode uses real input (foreground) even for a window: drag and drop between controls or
@@ -431,7 +459,7 @@ class Desktop:
                 time.sleep(0.05)
                 return {'mode': mode, 'control': target, 'control_class': w.class_name(target),
                         'from': list(p0), 'to': list(p1)}
-            self._prepare_foreground(hwnd)
+            state = self._take_foreground(hwnd)
             s0 = self._screen_point(hwnd, start_x, start_y)
             s1 = self._screen_point(hwnd, x, y)
             w.mouse_move(*s0)
@@ -453,9 +481,10 @@ class Desktop:
             out = {'mode': mode, 'from': list(s0), 'to': list(s1)}
             if abs(end[0] - s1[0]) > 2 or abs(end[1] - s1[1]) > 2:
                 out['warning'] = f'the cursor ended at {list(end)}, not at the target'
-            return out
+            return self._give_back(hwnd, state, out, keep_focus)
 
-    def scroll(self, x=None, y=None, direction='down', amount=3, window=None, mode='auto') -> dict:
+    def scroll(self, x=None, y=None, direction='down', amount=3, window=None, mode='auto',
+               keep_focus=False) -> dict:
         if direction not in ('up', 'down', 'left', 'right'):
             raise ValueError('direction must be up, down, left or right')
         hwnd = self.resolve(window)
@@ -483,7 +512,7 @@ class Desktop:
                                    '"down" | "up", mode="background"), which scrolls the focused page or pane; or '
                                    'use mode="foreground".')
                 return out
-            self._prepare_foreground(hwnd)
+            state = self._take_foreground(hwnd)
             if x is not None and y is not None:
                 _move_and_hover(*self._screen_point(hwnd, x, y))
             # One wheel event per notch: many apps and games count events, not the delta.
@@ -492,7 +521,7 @@ class Desktop:
                 if i:
                     time.sleep(0.02)
                 w.mouse_wheel(dy=step if vertical else 0, dx=0 if vertical else step)
-            return {'mode': mode, 'screen_point': list(w.cursor_pos())}
+            return self._give_back(hwnd, state, {'mode': mode, 'screen_point': list(w.cursor_pos())}, keep_focus)
 
     def screen_to_frame(self, hwnd: int, sx: int, sy: int) -> tuple[int, int]:
         """Physical screen pixels to the target's screenshot frame (client pixels before any screenshot)."""
@@ -525,7 +554,8 @@ class Desktop:
         return {'x': ix, 'y': iy, 'screen': [sx, sy]}
 
     # -- keyboard ---------------------------------------------------------------------
-    def type_text(self, text: str, window=None, mode='auto', control: int | None = None) -> dict:
+    def type_text(self, text: str, window=None, mode='auto', control: int | None = None,
+                  keep_focus=False) -> dict:
         hwnd = self.resolve(window)
         mode = self._mode(hwnd, mode)
         with self.lock:
@@ -557,16 +587,17 @@ class Desktop:
                     out['note'] = ('chars counts posted input. Chromium may have dropped some or all of it. '
                                    'Check the field with element_text before continuing.')
                 return out
-            self._prepare_foreground(hwnd)
+            state = self._take_foreground(hwnd)
             fg = w.foreground_window()
             focus = w.focused_control(fg) if fg else 0
             paced = w.needs_paced_typing(focus)
             w.type_unicode(text, focus, paced)
-            return {'mode': mode, 'chars': len(text), 'control_class': w.class_name(focus) if focus else None,
-                    'paced': paced}
+            return self._give_back(hwnd, state, {'mode': mode, 'chars': len(text), 'paced': paced,
+                                                 'control_class': w.class_name(focus) if focus else None},
+                                   keep_focus)
 
     def key(self, keys: str, repeat: int = 1, hold: float = 0.0, window=None, mode='auto',
-            control: int | None = None) -> dict:
+            control: int | None = None, keep_focus=False) -> dict:
         hwnd = self.resolve(window)
         mode = self._mode(hwnd, mode)
         repeat = max(1, min(100, int(repeat)))
@@ -589,9 +620,9 @@ class Desktop:
                 if note:
                     out['note'] = note
                 return out
-            self._prepare_foreground(hwnd)
+            state = self._take_foreground(hwnd)
             w.key_events(w.parse_keys(keys), repeat, hold)
-            return {'mode': mode}
+            return self._give_back(hwnd, state, {'mode': mode}, keep_focus)
 
     def set_text(self, text: str, window=None, control: int | None = None) -> dict:
         """Replace a control's whole text with WM_SETTEXT (edit boxes, labels). Works in the background."""

@@ -322,5 +322,46 @@ class BackgroundInput(unittest.TestCase):
         self.assertEqual((out['foreground_before'], out['foreground_after']), (99, 42))
 
 
+class ForegroundGiveBackTest(unittest.TestCase):
+    """Foreground input on a window returns focus and the cursor to the user's window."""
+
+    def setUp(self):
+        patches = [patch.object(win32.user32, 'GetAncestor', return_value=10),
+                   patch.object(win32.user32, 'SetCursorPos'),
+                   patch.object(win32, 'is_window', return_value=True),
+                   patch.object(win32, 'focus_window', return_value=True),
+                   patch('ok_use.control.time.sleep')]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def give_back(self, foreground_now, before=99, keep_focus=False):
+        with patch.object(win32, 'foreground_window', return_value=foreground_now):
+            return Desktop._give_back(10, (before, (5, 6)), {'mode': 'foreground'}, keep_focus)
+
+    def test_restores_the_user_window_and_cursor(self):
+        out = self.give_back(10)
+        win32.focus_window.assert_called_once_with(99)
+        win32.user32.SetCursorPos.assert_called_once_with(5, 6)
+        self.assertTrue(out['focus_restored'])
+
+    def test_keep_focus_target_already_in_front_and_user_switch_leave_focus_alone(self):
+        for kwargs in ({'foreground_now': 10, 'keep_focus': True}, {'foreground_now': 10, 'before': 10},
+                       {'foreground_now': 42}, {'foreground_now': 10, 'before': 0}):
+            out = self.give_back(**kwargs)
+            self.assertNotIn('focus_restored', out, kwargs)
+        win32.focus_window.assert_not_called()
+        win32.user32.SetCursorPos.assert_not_called()
+
+    def test_foreground_key_gives_focus_back(self):
+        desk = Desktop()
+        with patch.object(desk, 'resolve', return_value=10), patch.object(desk, '_prepare_foreground'), \
+                patch.object(win32, 'cursor_pos', return_value=(1, 2)), patch.object(win32, 'key_events'), \
+                patch.object(win32, 'foreground_window', side_effect=[99, 10]):
+            out = desk.key('enter', window=10, mode='foreground')
+        win32.focus_window.assert_called_once_with(99)
+        self.assertTrue(out['focus_restored'])
+
+
 if __name__ == '__main__':
     unittest.main()
