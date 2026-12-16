@@ -65,14 +65,15 @@ screenshot of a target before clicking by coordinates. find_elements rects use t
 TARGETS. Omit `window` to act on the screen with real input (moves the user's cursor). Pass `window` (hwnd from \
 list_windows, a title substring, "pid:1234" or "process:notepad.exe") to work inside that window; screenshots \
 then show only its client area, even when it is covered.
-MODE for click/key/type_text/scroll with a window: "background" (default) posts messages without focusing the \
-window or moving the cursor; "foreground" focuses it and sends real input. Background input works for most \
+MODE for click/key/type_text/scroll with a window: "background" (default) posts messages without moving the \
+cursor. Apps can still activate themselves. Check foreground_changed on clicks. "foreground" focuses the \
+window and sends real input. Background input works for most \
 classic Win32/WinForms/WPF apps but games and Chromium content often ignore it: if an action has no visible \
 effect, retry with mode="foreground". drag uses real input by default.
 TEXT ENTRY. To put more than a few words into a field or editor (several lines, a path, a form value), set it in \
 one step: element_action(action="set_value", value=...) on the field from find_elements, or set_text(window=...) \
-on the focused edit control. Both are instant, work in the background and cannot garble, also when the task says \
-"type". Then check once with element_text. If neither reaches the field, or the text must go in at the cursor \
+on a native edit control. For Chromium fields use set_value. Then check once with element_text. \
+If neither reaches the field, or the text must go in at the cursor \
 without replacing the rest: clipboard_write + key("ctrl+v"). Use type_text for short input and when keystrokes \
 themselves matter (a search box that reacts to each key, a terminal, a game); it is slower (one character at a \
 time in some editors) and background typing can report success while the app ignores it.
@@ -204,7 +205,8 @@ def build_server(desktop=None):
     def element_text(element: str | None = None, window: Window = None, max_chars: int = 4000) -> dict:
         """Read text without a screenshot: a document's or page's text (browsers, editors), a field's value,
         or the visible names inside a container or whole window (dialog messages, lists, labels).
-        Pass an element id from find_elements, or a window to read all of it."""
+        Pass an element id from find_elements or a window. max_chars is clamped to 100..100000.
+        A truncated document can be shorter than max_chars after blank lines and objects are removed."""
         return uia.text(element, window, max_chars)
 
     @tool()
@@ -235,6 +237,7 @@ def build_server(desktop=None):
               window: Window = None, mode: str = 'auto', modifiers: str | None = None) -> dict:
         """Click at (x, y) in the target's frame (screen mode: current cursor position when omitted).
         button: left | right | middle. clicks: 2 = double click. modifiers e.g. "ctrl" or "shift+ctrl".
+        Background clicks report foreground_changed if a switch is observed. Check before repeating.
         With real input the cursor hovers briefly before the press and the button stays down 0.05 s,
         so apps that poll the mouse each frame (games) see the click."""
         return desk.click(x, y, button, clicks, window, mode, modifiers)
@@ -285,9 +288,9 @@ def build_server(desktop=None):
     @tool()
     def type_text(text: str, window: Window = None, mode: str = 'auto', control: int | None = None) -> dict:
         """Type text as keystrokes (any Unicode; newlines press Enter) into the focused control, or into
-        `control`. For more than a few words use element_action(set_value) or set_text instead (instant, cannot
-        garble); type_text is for short input and for apps that react to each key. In background mode (the default with a window) it goes to the window's focused control without
-        focusing the window: no need to focus or click the field first.
+        `control`. Background mode (the default with a window) posts keystrokes. On Chromium it accepts only
+        one line of up to 256 UTF-16 units. chars counts attempted input and verified=False means delivery
+        is unknown. To replace a web field use element_action(action="set_value", value=...) on the field.
         Real (foreground) typing goes as fast as the app takes it (~2 ms per character) in most apps; text
         boxes on the text services framework (Windows 11 Notepad, UWP/WinUI) need ~12 ms per character
         ("paced" in the result). Check the result with element_text: background typing can be ignored."""
@@ -304,11 +307,9 @@ def build_server(desktop=None):
 
     @tool()
     def set_text(text: str, window: str | int, control: int | None = None) -> dict:
-        """Replace the whole text of an edit control (the focused one, or `control`) in one step: the way to
-        enter several lines or a long value (Notepad's editor, a text box, a file-name box), instant, in the
-        background, never garbled. Prefer it (or element_action set_value) to type_text for more than a few
-        words, also when asked to "type". A rare app that tracks keystrokes itself may miss it: check with
-        element_text, and fall back to clipboard_write + key("ctrl+v")."""
+        """Replace the whole text of a native edit control (the focused one, or `control`) in the background.
+        Useful for long text in Notepad or a file-name box. Check with element_text. For Chromium web fields,
+        use find_elements and element_action(action="set_value", value=...) on the field."""
         return desk.set_text(text, window, control)
 
     # -- windows ------------------------------------------------------------------------

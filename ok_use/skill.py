@@ -73,10 +73,10 @@ it misses later elements.
 
 ## Entering text
 
-More than a few words (several lines, a path, a form value): set it in one step with
-`ok.element_action(element=..., action="set_value", value=...)` or `ok.set_text(text=..., window=...)` (the
-focused edit control), also when the task says "type". The setter verifies the resulting value and raises
-if the provider ignores it; check the form before submitting. If neither reaches the field, or the text goes in at the cursor:
+For long or multiline text use `ok.element_action(element=..., action="set_value", value=...)` on the field.
+It verifies the resulting value. Native edit controls also support `ok.set_text(text=..., window=...)`.
+Check the form before submitting. Chromium background `type_text` accepts only short, single-line input
+and cannot verify delivery. Check the field with `element_text`. For insertion at the cursor use
 `ok.clipboard_write(text=...)` then `ok.key(keys="ctrl+v", window=...)`. Keep `type_text` for short input and
 for apps that react to each keystroke.
 

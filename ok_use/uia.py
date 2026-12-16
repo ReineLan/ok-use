@@ -69,6 +69,7 @@ ACTIONS = ('invoke', 'toggle', 'select', 'expand', 'collapse', 'set_value', 'scr
 
 POPUP_MAX = 3  # owned popups searched along with a window
 QT_COMBO_MAX_ROWS = 1000  # rows walked with the arrow keys before giving up
+CHROMIUM_VALUE_LIMIT = 10000  # Chromium clips accValue and UIA Value at this many UTF-16 units
 
 
 class UiaError(RuntimeError):
@@ -495,8 +496,17 @@ class Uia:
         if action == 'set_value':
             # The raw __com__ setter returns an HRESULT without raising on failure. Use the checked
             # indexed property and wait for Chromium's asynchronous renderer update before claiming success.
-            acc.accValue[child] = str(value)
-            self._wait_value(lambda: acc.accValue(child), str(value))
+            expected = str(value)
+            acc.accValue[child] = expected
+            if el.CurrentFrameworkId == 'Chrome' and len(expected.encode('utf-16-le')) >= 2 * CHROMIUM_VALUE_LIMIT:
+                # A matching prefix cannot verify a long textarea. Read the raw range, including
+                # whitespace and room for unexpected trailing text, without writing a second time.
+                limit = self._readback_limit(expected)
+                self._wait_value(lambda: self._range_text(mod, el, limit), expected,
+                                 error='Could not verify the full Chromium field. The write may have taken '
+                                       'effect. Check the field before retrying.')
+            else:
+                self._wait_value(lambda: acc.accValue(child), expected)
             return 'MSAA put_accValue'
         if action == 'select':
             if value is not None:
@@ -941,6 +951,19 @@ class Uia:
         return w.focus_window(before) if w.is_window(before) else False
 
     # -- read ---------------------------------------------------------------------------
+    @staticmethod
+    def _range_text(mod, el, limit: int) -> str | None:
+        pattern = el.GetCurrentPattern(PAT_TEXT)
+        if not pattern:
+            return None
+        doc = pattern.QueryInterface(mod.IUIAutomationTextPattern).DocumentRange
+        text = doc.GetText(limit)
+        # Some providers count UTF-16 units. A probe can end halfway through an emoji,
+        # or appear short in Python even when the provider filled the entire buffer.
+        if text and len(text) < limit and len(text.encode('utf-16-le', 'surrogatepass')) >= 2 * limit:
+            text = doc.GetText(2 * limit)
+        return text
+
     def text(self, element: str | None = None, window=None, max_chars: int = 4000, popups: bool = True) -> dict:
         if element:
             el, hwnd = self._element(element)
@@ -951,15 +974,13 @@ class Uia:
             el = None
         max_chars = max(100, min(100000, int(max_chars)))
 
-        def doc_text(e):
-            p = e.GetCurrentPattern(PAT_TEXT)
-            if p:
-                text = p.QueryInterface(worker_mod[0].IUIAutomationTextPattern).DocumentRange.GetText(max_chars)
-                if text and text.strip():
-                    return text
+        def doc_text(mod, e, source):
+            # Probe before removing blank lines and embedded objects. The extra character
+            # is evidence of a longer range, never part of the returned text.
+            text = self._range_text(mod, e, max_chars + 1)
+            if text and (len(text) > max_chars or text.strip()):
+                return source, text[:max_chars], len(text) > max_chars
             return None
-
-        worker_mod = [None]
 
         def label_text(control_type, native, name) -> str:
             """A classic label's own text when its accessible name hides it (WinForms sets AccessibleName
@@ -974,27 +995,26 @@ class Uia:
             return text if text and text != (self._value(name) or '').strip() else ''
 
         def run(mod, auto):
-            worker_mod[0] = mod
             target = el or auto.ElementFromHandle(hwnd)
-            text = doc_text(target)
-            if text:
-                return 'text', text
+            result = doc_text(mod, target, 'text')
+            if result:
+                return result
             if el is None:  # a whole window: its document (the web page, the editor's text) first
                 docs = target.FindAll(SCOPE_DESCENDANTS, auto.CreateAndCondition(
                     auto.CreatePropertyCondition(P_CONTROLTYPE, ROLES['document']),
                     auto.CreatePropertyCondition(P_OFFSCREEN, False)))
                 for i in range(docs.Length if docs else 0):
-                    text = doc_text(docs.GetElement(i))
-                    if text:
-                        return 'document', text
+                    result = doc_text(mod, docs.GetElement(i), 'document')
+                    if result:
+                        return result
             value = self._value(target.GetCurrentPropertyValue(P_VALUE))
             if value:
-                return 'value', value
+                return 'value', value, False
             if el is not None:
                 label = label_text(target.CurrentControlType, target.CurrentNativeWindowHandle,
                                    target.CurrentName)
                 if label:
-                    return 'text', label
+                    return 'text', label, False
             # A container: the visible names of what is inside it, in tree order.
             req = auto.CreateCacheRequest()
             req.AddProperty(P_NAME)
@@ -1019,13 +1039,13 @@ class Uia:
                     size += len(n) + 1
                     if size > max_chars:
                         break
-            return 'names', '\n'.join(parts)
+            return 'names', '\n'.join(parts), False
 
-        kind, text = self._call(run)
+        kind, text, truncated = self._call(run)
         # U+FFFC stands for embedded objects (images, widgets) in document text: noise for an agent.
         text = '\n'.join(l.rstrip() for l in text.replace('￼', '').splitlines() if l.strip())
         out = {'source': kind, 'text': text[:max_chars]}
-        if len(text) > max_chars:
+        if truncated or len(text) > max_chars:
             out['truncated'] = True
         if el is None and popups:
             popups = w.owned_popups(hwnd)[:POPUP_MAX]

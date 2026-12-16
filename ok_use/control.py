@@ -22,6 +22,9 @@ import psutil
 from . import win32 as w
 
 MAX_PIXELS = 1_150_000
+CHROMIUM_CLASSES = ('Chrome_WidgetWin', 'Chrome_RenderWidgetHost')
+# WM_CHAR posts one message per UTF-16 unit. Keep this path for short keystroke input only.
+CHROMIUM_POST_LIMIT = 256
 MODES = ('auto', 'background', 'foreground')
 INTEGRITY_RANK = {'untrusted': 0, 'low': 1, 'medium': 2, 'medium+': 2, 'high': 3, 'system': 4, 'protected': 5}
 
@@ -276,13 +279,14 @@ class Desktop:
                 down, up, dbl, mk = w.BUTTON_MSGS[button]
                 mk |= (0x4 if 0x10 in mods else 0) | (0x8 if 0x11 in mods else 0)
                 lp = w.make_lparam(tx, ty)
+                before = w.foreground_window()
                 _post(target, w.WM_MOUSEMOVE, 0, lp)
                 for i in range(clicks):
                     _post(target, dbl if i % 2 == 1 else down, mk, lp)
                     _post(target, up, mk & ~w.BUTTON_MSGS[button][3], lp)
-                time.sleep(0.05)  # posted input is async; let focus changes land before the next action
+                changes = _check_foreground(before)
                 return {'mode': mode, 'hwnd': hwnd, 'control': target, 'control_class': w.class_name(target),
-                        'client_point': [cx, cy]}
+                        'client_point': [cx, cy], **changes}
             self._prepare_foreground(hwnd)
             if x is not None and y is not None:
                 _move_and_hover(*self._screen_point(hwnd, x, y))
@@ -342,6 +346,7 @@ class Desktop:
                     raise ValueError('background mouse_down/up need x and y')
                 cx, cy = self._client_point(hwnd, x, y)
                 held = self.held.get(hwnd)
+                before = w.foreground_window()
                 if action == 'down':
                     if not held:
                         target, tx, ty = self._child_at(hwnd, cx, cy)
@@ -361,7 +366,7 @@ class Desktop:
                     else:
                         target, tx, ty = self._child_at(hwnd, cx, cy)
                         _post(target, up_msg, 0, w.make_lparam(tx, ty))
-                return {'mode': mode, 'control': target}
+                return {'mode': mode, 'control': target, **_check_foreground(before)}
             self._prepare_foreground(hwnd)
             if x is not None and y is not None:
                 sx, sy = self._screen_point(hwnd, x, y)
@@ -526,11 +531,19 @@ class Desktop:
         with self.lock:
             if mode == 'background':
                 target = control or w.focused_control(hwnd)
+                cls = w.class_name(target)
+                chromium = cls.startswith(CHROMIUM_CLASSES)
+                if chromium and ('\r' in text or '\n' in text or
+                                 len(text.encode('utf-16-le')) > 2 * CHROMIUM_POST_LIMIT):
+                    # Never post a partial value or replace existing content at the caret.
+                    raise ValueError('Chromium can drop long or multiline background input. Nothing was posted. '
+                                     'To replace the field, use find_elements and '
+                                     'element_action(action="set_value", value=...) on the field.')
                 # RichEdit-based editors (Windows 11 Notepad) ignore a posted '\r' character: the lines ran
                 # together. They get Enter as the key itself (TranslateMessage makes the '\r' from it). Others
                 # keep the '\r' character: a posted Enter key goes through the app's IsDialogMessage, which
                 # presses a dialog's default button instead of breaking the line.
-                rich = 'richedit' in w.class_name(target).lower()
+                rich = 'richedit' in cls.lower()
                 for ch in text.replace('\r\n', '\n'):
                     if ch == '\n' and rich:
                         _post(target, w.WM_KEYDOWN, 0x0D, w.key_lparam(0x0D, False))
@@ -538,7 +551,12 @@ class Desktop:
                         continue
                     for unit in w._utf16('\r' if ch == '\n' else ch):
                         _post(target, w.WM_CHAR, unit, 1)
-                return {'mode': mode, 'control': target, 'control_class': w.class_name(target), 'chars': len(text)}
+                out = {'mode': mode, 'control': target, 'control_class': cls, 'chars': len(text)}
+                if chromium:
+                    out['verified'] = False
+                    out['note'] = ('chars counts posted input. Chromium may have dropped some or all of it. '
+                                   'Check the field with element_text before continuing.')
+                return out
             self._prepare_foreground(hwnd)
             fg = w.foreground_window()
             focus = w.focused_control(fg) if fg else 0
@@ -581,6 +599,11 @@ class Desktop:
         if not hwnd:
             raise ValueError('set_text needs a window')
         target = control or w.focused_control(hwnd)
+        # focused_control can fall back to the top-level window. WM_SETTEXT would rename it.
+        if not control and w.class_name(target).startswith(CHROMIUM_CLASSES):
+            raise ValueError('No native edit control has focus. To avoid changing the Chromium window title, '
+                             'use find_elements and element_action(action="set_value", value=...) on the field '
+                             'or pass a native edit control handle.')
         if w.is_combo(target):  # the focus is reported on the combo, not its edit
             target = w.combo_edit(target) or target
         ok = w.set_edit_text(target, text)
@@ -720,6 +743,18 @@ def _hover(x: int, y: int):
     for px, py in _jitter((x, y)):
         w.mouse_move(round(px), round(py))
         time.sleep(0.03)
+
+
+def _check_foreground(before: int) -> dict:
+    """Sample while posted mouse messages settle. The user may also switch apps, so never restore focus."""
+    for _ in range(15):
+        time.sleep(0.01)
+        now = w.foreground_window()
+        if now and now != before:
+            return {'foreground_changed': True, 'foreground_before': before, 'foreground_after': now,
+                    'note': 'The foreground window changed during background input. The action may have '
+                            'taken effect. Check the result before repeating it.'}
+    return {}
 
 
 def _post(hwnd, msg, wparam=0, lparam=0):

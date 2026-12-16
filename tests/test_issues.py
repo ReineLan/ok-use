@@ -1,11 +1,15 @@
-"""Regression tests for GitHub issues #2-#6."""
+"""Regression tests for GitHub issues #2-#10."""
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import win32con
+import win32gui
+
 from ok_use import uia as uia_mod
 from ok_use import win32
-from ok_use.client import Client
+from ok_use.client import Client, ToolError
+from ok_use.control import Desktop
 from ok_use.uia import (P_CONTROLTYPE, P_HAS_RANGE, P_HAS_VALUE, P_NAME, P_RANGE_VALUE, P_RECT, P_VALUE, ROLES,
                         Uia)
 
@@ -114,7 +118,6 @@ class NativeControlHint(unittest.TestCase):  # issue #6
 
 class ChromiumScroll(unittest.TestCase):  # issue #5
     def scroll(self, cls):
-        from ok_use.control import Desktop
         desk = Desktop.__new__(Desktop)
         desk.lock = __import__('threading').Lock()
         desk.resolve = Mock(return_value=10)
@@ -134,6 +137,189 @@ class ChromiumScroll(unittest.TestCase):  # issue #5
 
     def test_other_windows_have_no_note(self):
         self.assertNotIn('note', self.scroll('Notepad'))
+
+
+class TextRange(unittest.TestCase):  # issue #7
+    def read(self, source, raw, limit, bound):
+        # Run the worker callback, including pattern lookup and document selection.
+        uia = Uia(Mock())
+        auto, doc = Mock(), Mock()
+        pattern = doc.GetCurrentPattern.return_value.QueryInterface.return_value
+        pattern.DocumentRange.GetText.side_effect = lambda count: raw[:count]
+        uia._call = lambda fn: fn(Mock(), auto)
+        if source == 'text':
+            out = uia.text(element=uia._remember(doc, 10), max_chars=limit)
+        else:
+            root = auto.ElementFromHandle.return_value
+            root.GetCurrentPattern.return_value = None
+            root.FindAll.return_value = SimpleNamespace(Length=1, GetElement=lambda i: doc)
+            out = uia.text(window=10, max_chars=limit, popups=False)
+        pattern.DocumentRange.GetText.assert_called_once_with(bound + 1)
+        self.assertEqual(out['source'], source)
+        return out
+
+    def test_exact_limit_and_overflow_including_hard_cap(self):
+        for source in ('text', 'document'):
+            for limit, bound in ((4000, 4000), (200000, 100000)):
+                with self.subTest(source=source, limit=limit):
+                    raw = 'a' * bound
+                    self.assertNotIn('truncated', self.read(source, raw, limit, bound))
+                    out = self.read(source, raw + '!', limit, bound)
+                    self.assertTrue(out['truncated'])
+                    self.assertEqual(out['text'], raw)
+
+    def test_cleanup_cannot_hide_overflow_or_include_probe_character(self):
+        for source in ('text', 'document'):
+            for prefix in ('\r\n\n', '\ufffc', ' ' * 100):
+                with self.subTest(source=source, prefix=prefix):
+                    content = 'a' * (100 - len(prefix))
+                    out = self.read(source, prefix + content + '!', 100, 100)
+                    self.assertEqual(out, {'source': source, 'text': content, 'truncated': True})
+
+    def test_utf16_probe_may_split_a_surrogate_pair(self):
+        uia, doc = Uia(Mock()), Mock()
+        uia._call = lambda fn: fn(Mock(), Mock())
+        eid = uia._remember(doc, 10)
+        pattern = doc.GetCurrentPattern.return_value.QueryInterface.return_value
+        for size in (100, 101):
+            raw = ('😀' * size).encode('utf-16-le')
+            pattern.DocumentRange.GetText.side_effect = lambda n: raw[:2 * n].decode('utf-16-le', 'surrogatepass')
+            out = uia.text(element=eid, max_chars=100)
+            self.assertEqual(out['text'], '😀' * 100)
+            self.assertEqual(bool(out.get('truncated')), size > 100)
+
+
+class SetText(unittest.TestCase):  # issue #8
+    def setUp(self):
+        # A hidden, disposable window with a real caption, Edit and editable combo.
+        cls = win32gui.WNDCLASS()
+        cls.lpszClassName = 'Chrome_WidgetWin_ok_use_test'
+        cls.hInstance = win32gui.GetModuleHandle(None)
+        cls.lpfnWndProc = win32gui.DefWindowProc
+        atom = win32gui.RegisterClass(cls)
+        self.addCleanup(win32gui.UnregisterClass, cls.lpszClassName, cls.hInstance)
+        self.root = win32gui.CreateWindow(atom, 'Original', 0, 0, 0, 100, 100, 0, 0, cls.hInstance, None)
+        self.addCleanup(win32gui.DestroyWindow, self.root)
+        self.desk = Desktop()
+
+    def test_implicit_root_never_receives_settext(self):
+        self.assertEqual(win32.focused_control(self.root), self.root)
+        client = Client(local=True)
+        with self.assertRaisesRegex(ToolError, 'set_value'):
+            client.set_text(text='private', window=self.root)
+        self.assertEqual(win32.window_text(self.root), 'Original')
+        result = client.batch(steps=[{'tool': 'type_text', 'window': self.root, 'text': 'one\ntwo'},
+                                     {'tool': 'type_text', 'window': self.root, 'text': 'next'}])
+        self.assertEqual(result['ran'], 1)
+        self.assertIn('set_value', result['steps'][0]['error'])
+
+    def test_native_fields_still_work(self):
+        for cls, style in (('Edit', 0), ('ComboBox', win32con.CBS_DROPDOWN)):
+            child = win32gui.CreateWindow(cls, '', win32con.WS_CHILD | style, 0, 0, 80, 20,
+                                          self.root, 1, 0, None)
+            edit = win32.combo_edit(child) if cls == 'ComboBox' else child
+            for control in (child, None):
+                with patch.object(win32, 'focused_control', return_value=child):
+                    text = f'{cls} {control}'
+                    out = self.desk.set_text(text, window=self.root, control=control)
+                self.assertTrue(out['ok'])
+                self.assertEqual(out['control'], edit)
+                self.assertEqual(win32.control_text(edit), text)
+        self.assertEqual(win32.window_text(self.root), 'Original')
+
+
+class BackgroundInput(unittest.TestCase):
+    def setUp(self):
+        self.desk = Desktop()
+        self.classes = {10: 'Chrome_WidgetWin_1', 11: 'Chrome_RenderWidgetHostHWND'}
+        self.enterContext(patch.object(win32, 'is_window', return_value=True))
+        self.enterContext(patch.object(win32, 'modal_popup', return_value=0))
+        self.enterContext(patch.object(win32, 'class_name', side_effect=self.classes.get))
+        self.enterContext(patch.object(win32, 'focused_control', return_value=11))
+        self.post = self.enterContext(patch.object(win32, 'post'))
+
+    def test_chromium_rejects_unsafe_input_before_first_post(self):  # issue #9
+        for control in (None, 10, 11):
+            for text in ('a\nb', 'a\rb', 'a\r\nb', 'x' * 12539, '😀' * 129):
+                with self.subTest(control=control, size=len(text)), self.assertRaisesRegex(ValueError, 'set_value'):
+                    self.desk.type_text(text, window=10, control=control)
+        self.post.assert_not_called()
+
+    def test_short_chromium_input_reports_unverified_posts(self):
+        out = self.desk.type_text('a😀', window=10, mode='background')
+        self.assertEqual([c.args[2] for c in self.post.call_args_list], [97, 0xd83d, 0xde00])
+        self.assertEqual(out['chars'], 2)
+        self.assertFalse(out['verified'])
+        self.assertIn('element_text', out['note'])
+
+    def test_chromium_limit_is_inclusive_and_background_only(self):
+        self.desk.type_text('😀' * 128, window=10)
+        self.assertEqual(self.post.call_count, 256)
+        with patch.object(self.desk, '_prepare_foreground'), patch.object(win32, 'foreground_window', return_value=10), \
+                patch.object(win32, 'type_unicode') as send:
+            text = 'first\n' + 'a' * 500
+            out = self.desk.type_text(text, window=10, mode='foreground')
+        send.assert_called_once_with(text, 11, False)
+        self.assertEqual(out['chars'], len(text))
+
+    def test_long_chromium_setter_checks_the_full_range_once_written(self):
+        uia, el, acc = Uia(Mock()), Mock(), Mock()
+        el.CurrentFrameworkId = 'Chrome'
+        el.CurrentNativeWindowHandle = 0
+        el.CurrentControlType = ROLES['edit']
+        value = 'a' * 10000 + '\n' + 'b' * 2538
+        acc.accValue = Mock(return_value=value[:10000])
+        acc.accValue.__setitem__ = Mock()
+        uia._msaa_object = Mock(return_value=(acc, 0))
+        pattern = el.GetCurrentPattern.return_value.QueryInterface.return_value
+        read = pattern.DocumentRange.GetText
+        read.side_effect = [value[:10000], value]
+        with patch('ok_use.uia.time.sleep'):
+            self.assertEqual(uia._background(Mock(), el, 10, 'set_value', value), 'MSAA put_accValue')
+        acc.accValue.__setitem__.assert_called_once_with(0, value)
+        self.assertEqual(read.call_count, 2)
+        read.side_effect = None
+        read.return_value = value + 'extra'
+        with patch('ok_use.uia.time.monotonic', side_effect=[0, 1]), self.assertRaises(uia_mod.NoBackgroundPath):
+            uia._background(Mock(), el, 10, 'set_value', value)
+
+    def test_native_newlines_in_rich_edit_and_dialog(self):
+        for cls, newline in (('RichEditD2DPT', [win32.WM_KEYDOWN, win32.WM_KEYUP]), ('Edit', [win32.WM_CHAR])):
+            self.classes[11] = cls
+            self.post.reset_mock()
+            self.desk.type_text('a\r\nb', window=10, control=11)
+            self.assertEqual([(c.args[1], c.args[2]) for c in self.post.call_args_list],
+                             [(win32.WM_CHAR, 97), *((msg, 13) for msg in newline), (win32.WM_CHAR, 98)])
+
+    def test_winui_activation_is_reported_without_restoring_focus(self):  # issue #10
+        self.classes.update({10: 'Notepad', 11: 'Microsoft.UI.Content.DesktopChildSiteBridge'})
+        with patch.object(self.desk, '_child_at', return_value=(11, 5, 5)), \
+                patch.object(win32, 'focus_window') as focus, patch('ok_use.control.time.sleep'):
+            for action in ('click', 'down', 'up'):
+                with patch.object(win32, 'foreground_window', side_effect=[99, 99, 10]):
+                    out = (self.desk.click(5, 5, window=10) if action == 'click' else
+                           self.desk.mouse_button(action, x=5, y=5, window=10, mode='background'))
+                self.assertTrue(out['foreground_changed'])
+                self.assertIn('foreground', out['note'])
+            focus.assert_not_called()
+        self.assertFalse(self.desk.held)
+        self.assertEqual([c.args[0] for c in self.post.call_args_list], [11] * 7)
+
+    def test_chromium_clicks_keep_normal_result_when_foreground_is_stable(self):
+        with patch.object(self.desk, '_child_at', return_value=(11, 5, 5)), patch('ok_use.control.time.sleep'):
+            for button, count, before in (('left', 1, 10), ('left', 2, 99), ('right', 1, 99)):
+                with patch.object(win32, 'foreground_window', return_value=before):
+                    out = self.desk.click(5, 5, button, count, window=10, mode='background')
+                self.assertNotIn('note', out)
+                self.assertEqual(out['control'], 11)
+
+    def test_user_switch_is_reported_without_moving_focus(self):
+        with patch.object(self.desk, '_child_at', return_value=(11, 5, 5)), \
+                patch.object(win32, 'foreground_window', side_effect=[99, 0, 42]), \
+                patch.object(win32, 'focus_window') as focus, patch('ok_use.control.time.sleep'):
+            out = self.desk.click(5, 5, window=10)
+        focus.assert_not_called()
+        self.assertEqual((out['foreground_before'], out['foreground_after']), (99, 42))
 
 
 if __name__ == '__main__':
