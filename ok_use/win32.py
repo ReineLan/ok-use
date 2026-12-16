@@ -374,10 +374,11 @@ GW_OWNER = 4
 POPUP_NOISE = {'tooltips_class32', 'ime', 'msctfime ui', 'sysshadow', 'comboboxlistshadow'}
 
 
-def owned_popups(hwnd) -> list[int]:
+def owned_popups(hwnd, min_size: int = 5) -> list[int]:
     """Visible top-level windows owned by hwnd (directly or through another owned window): dialogs, sign-in
     and sync prompts, menus, a native select's drop-down. Topmost first. They are separate windows, so the
-    owner's accessibility tree and screenshots do not include them."""
+    owner's accessibility tree and screenshots do not include them. min_size=0 also lists windows that
+    are still empty (a WinUI menu is sized a moment after it is created)."""
     hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
     out = []
     for h in enum_windows():
@@ -388,8 +389,21 @@ def owned_popups(hwnd) -> list[int]:
             o, depth = user32.GetWindow(o, GW_OWNER), depth + 1
         if o == hwnd:
             _l, _t, cw, ch = window_rect(h)
-            if cw > 4 and ch > 4:
+            if cw >= min_size and ch >= min_size:
                 out.append(h)
+    return out
+
+
+def open_popups(hwnd) -> set[int]:
+    """Visible top-level windows that belong to hwnd's window, of any size: the ones it owns plus the others
+    on its UI thread (a combo box's drop-down list is not owned). Menus, drop-downs and flyouts are among
+    them; comparing two calls tells whether one opened."""
+    root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+    tid = window_pid(root)[1]
+    out = set(owned_popups(root, 0))
+    for h in enum_windows():
+        if h != root and window_pid(h)[1] == tid and class_name(h).lower() not in POPUP_NOISE:
+            out.add(h)
     return out
 
 
@@ -611,6 +625,18 @@ def focused_control(hwnd) -> int:
         if root == (user32.GetAncestor(hwnd, GA_ROOT) or hwnd):
             return gti.hwndFocus
     return hwnd
+
+
+GUI_INMENUMODE, GUI_POPUPMENUMODE = 0x4, 0x10
+
+
+def menu_or_capture(hwnd) -> bool:
+    """True while hwnd's GUI thread shows a menu or holds the mouse capture (an open drop-down list):
+    both close when the window loses the foreground."""
+    gti = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+    if not user32.GetGUIThreadInfo(window_pid(hwnd)[1], ctypes.byref(gti)):
+        return False
+    return bool(gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) or gti.hwndMenuOwner or gti.hwndCapture)
 
 
 # -- capture -------------------------------------------------------------------------

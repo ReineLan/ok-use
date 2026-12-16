@@ -498,7 +498,7 @@ class Uia:
             # indexed property and wait for Chromium's asynchronous renderer update before claiming success.
             expected = str(value)
             acc.accValue[child] = expected
-            if el.CurrentFrameworkId == 'Chrome' and len(expected.encode('utf-16-le')) >= 2 * CHROMIUM_VALUE_LIMIT:
+            if el.CurrentFrameworkId == 'Chrome' and len(expected.encode('utf-16-le', 'surrogatepass')) >= 2 * CHROMIUM_VALUE_LIMIT:
                 # A matching prefix cannot verify a long textarea. Read the raw range, including
                 # whitespace and room for unexpected trailing text, without writing a second time.
                 limit = self._readback_limit(expected)

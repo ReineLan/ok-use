@@ -183,20 +183,22 @@ class Desktop:
             raise w.WinError(f'could not bring window {hwnd} to the foreground; try mode="background" or '
                              'window_action(action="focus")')
 
-    def _take_foreground(self, hwnd: int) -> tuple[int, tuple[int, int]]:
-        """Focus the target for real input. Returns the user's foreground window and cursor to give back."""
-        state = (w.foreground_window(), w.cursor_pos())
+    def _take_foreground(self, hwnd: int) -> tuple[int, tuple[int, int], set[int]]:
+        """Focus the target for real input. Returns the user's foreground window and cursor to give back,
+        and the target's popups before the action."""
+        state = (w.foreground_window(), w.cursor_pos(), w.open_popups(hwnd) if hwnd else set())
         self._prepare_foreground(hwnd)
         return state
 
     @staticmethod
-    def _give_back(hwnd: int, state: tuple[int, tuple[int, int]], out: dict, keep_focus: bool) -> dict:
+    def _give_back(hwnd: int, state: tuple[int, tuple[int, int], set[int]], out: dict, keep_focus: bool) -> dict:
         """After a foreground action on a window, return focus and the cursor to the user's window.
 
         Skipped with keep_focus (games that pause or minimize when they lose focus), when the target
         already had focus, and when the foreground has moved on to a third window: the user switched
-        apps, so never take it back from them."""
-        before, cursor = state
+        apps, so never take it back from them. Also skipped while the action left a menu, drop-down
+        or new popup open in the target: losing the foreground would close it before the next call."""
+        before, cursor, popups = state
         if keep_focus or not hwnd:
             return out
         root = w.user32.GetAncestor(hwnd, w.GA_ROOT) or hwnd
@@ -204,6 +206,12 @@ class Desktop:
             return out
         time.sleep(RESTORE_DELAY)
         if w.foreground_window() != root:
+            return out
+        if w.menu_or_capture(root):
+            out['focus_kept'] = 'a menu or drop-down is open in the window, so it stays in front'
+            return out
+        if w.open_popups(root) - popups:
+            out['focus_kept'] = 'a popup opened in the window, so it stays in front'
             return out
         out['focus_restored'] = bool(w.focus_window(before))
         w.user32.SetCursorPos(*cursor)
@@ -630,11 +638,12 @@ class Desktop:
         if not hwnd:
             raise ValueError('set_text needs a window')
         target = control or w.focused_control(hwnd)
-        # focused_control can fall back to the top-level window. WM_SETTEXT would rename it.
-        if not control and w.class_name(target).startswith(CHROMIUM_CLASSES):
-            raise ValueError('No native edit control has focus. To avoid changing the Chromium window title, '
-                             'use find_elements and element_action(action="set_value", value=...) on the field '
-                             'or pass a native edit control handle.')
+        # focused_control falls back to the top-level window when no native control has focus (Chromium,
+        # WinUI, Qt, WPF). WM_SETTEXT would rename that window.
+        if not control and target == (w.user32.GetAncestor(target, w.GA_ROOT) or target):
+            raise ValueError('No native edit control has focus, and set_text would rename the window. Use '
+                             'find_elements and element_action(action="set_value", value=...) on the field, '
+                             'or pass a native edit control handle as control.')
         if w.is_combo(target):  # the focus is reported on the combo, not its edit
             target = w.combo_edit(target) or target
         ok = w.set_edit_text(target, text)
@@ -777,8 +786,9 @@ def _hover(x: int, y: int):
 
 
 def _check_foreground(before: int) -> dict:
-    """Sample while posted mouse messages settle. The user may also switch apps, so never restore focus."""
-    for _ in range(15):
+    """Sample while posted mouse messages settle (50 ms, the old fixed wait: WinUI activates itself within
+    about 10 ms). The user may also switch apps, so never restore focus."""
+    for _ in range(5):
         time.sleep(0.01)
         now = w.foreground_window()
         if now and now != before:

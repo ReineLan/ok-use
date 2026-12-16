@@ -71,8 +71,8 @@ window and sends real input. Background input works for most \
 classic Win32/WinForms/WPF apps but games and Chromium content often ignore it. For Chromium, Electron, \
 WebView2 and Tauri windows, press buttons and links with find_elements + element_action first: it works in \
 the background. Use mode="foreground" only when that fails or an action has no visible effect. Foreground \
-actions on a window return focus and the cursor to the user's window afterwards; pass keep_focus=True only \
-when the app must stay in front (games). drag uses real input by default.
+actions on a window return focus and the cursor to the user's window afterwards, unless the action opened a \
+menu, drop-down or popup there (focus_kept); pass keep_focus=True only when the app must stay in front (games). drag uses real input by default.
 TEXT ENTRY. To put more than a few words into a field or editor (several lines, a path, a form value), set it in \
 one step: element_action(action="set_value", value=...) on the field from find_elements, or set_text(window=...) \
 on a native edit control. For Chromium fields use set_value. Then check once with element_text. \
@@ -244,7 +244,7 @@ def build_server(desktop=None):
         Background clicks report foreground_changed if a switch is observed. Check before repeating.
         With real input the cursor hovers briefly before the press and the button stays down 0.05 s,
         so apps that poll the mouse each frame (games) see the click.
-        A foreground action on a window gives focus and the cursor back to the user's window afterwards (focus_restored in the result); keep_focus=True leaves the window in front, for games that pause or minimize when they lose focus."""
+        A foreground action on a window gives focus and the cursor back to the user's window afterwards (focus_restored in the result), except while a menu, drop-down or popup the action opened is showing (focus_kept); keep_focus=True leaves the window in front, for games that pause or minimize when they lose focus."""
         return desk.click(x, y, button, clicks, window, mode, modifiers, keep_focus)
 
     @tool()

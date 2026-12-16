@@ -213,6 +213,13 @@ class SetText(unittest.TestCase):  # issue #8
         self.assertEqual(result['ran'], 1)
         self.assertIn('set_value', result['steps'][0]['error'])
 
+    def test_any_implicit_top_level_window_is_refused(self):
+        for cls in ('Notepad', 'Qt6QWindowIcon', 'HwndWrapper[app]'):
+            with self.subTest(cls=cls), patch.object(win32, 'class_name', return_value=cls), \
+                    self.assertRaisesRegex(ValueError, 'rename the window'):
+                self.desk.set_text('x', window=self.root)
+        self.assertEqual(win32.window_text(self.root), 'Original')
+
     def test_native_fields_still_work(self):
         for cls, style in (('Edit', 0), ('ComboBox', win32con.CBS_DROPDOWN)):
             child = win32gui.CreateWindow(cls, '', win32con.WS_CHILD | style, 0, 0, 80, 20,
@@ -256,7 +263,7 @@ class BackgroundInput(unittest.TestCase):
         self.desk.type_text('😀' * 128, window=10)
         self.assertEqual(self.post.call_count, 256)
         with patch.object(self.desk, '_prepare_foreground'), patch.object(win32, 'foreground_window', return_value=10), \
-                patch.object(win32, 'type_unicode') as send:
+                patch.object(win32, 'open_popups', return_value=set()), patch.object(win32, 'type_unicode') as send:
             text = 'first\n' + 'a' * 500
             out = self.desk.type_text(text, window=10, mode='foreground')
         send.assert_called_once_with(text, 11, False)
@@ -326,10 +333,14 @@ class ForegroundGiveBackTest(unittest.TestCase):
     """Foreground input on a window returns focus and the cursor to the user's window."""
 
     def setUp(self):
+        self.popups = {7}
+        self.menu = False
         patches = [patch.object(win32.user32, 'GetAncestor', return_value=10),
                    patch.object(win32.user32, 'SetCursorPos'),
                    patch.object(win32, 'is_window', return_value=True),
                    patch.object(win32, 'focus_window', return_value=True),
+                   patch.object(win32, 'open_popups', side_effect=lambda h: set(self.popups)),
+                   patch.object(win32, 'menu_or_capture', side_effect=lambda h: self.menu),
                    patch('ok_use.control.time.sleep')]
         for p in patches:
             p.start()
@@ -337,7 +348,7 @@ class ForegroundGiveBackTest(unittest.TestCase):
 
     def give_back(self, foreground_now, before=99, keep_focus=False):
         with patch.object(win32, 'foreground_window', return_value=foreground_now):
-            return Desktop._give_back(10, (before, (5, 6)), {'mode': 'foreground'}, keep_focus)
+            return Desktop._give_back(10, (before, (5, 6), {7}), {'mode': 'foreground'}, keep_focus)
 
     def test_restores_the_user_window_and_cursor(self):
         out = self.give_back(10)
@@ -352,6 +363,20 @@ class ForegroundGiveBackTest(unittest.TestCase):
             self.assertNotIn('focus_restored', out, kwargs)
         win32.focus_window.assert_not_called()
         win32.user32.SetCursorPos.assert_not_called()
+
+    def test_open_menu_drop_down_or_new_popup_keeps_the_window_in_front(self):
+        for menu, popups, reason in ((True, {7}, 'menu'), (False, {7, 8}, 'popup')):
+            with self.subTest(reason=reason):
+                self.menu, self.popups = menu, popups
+                out = self.give_back(10)
+                self.assertIn(reason, out['focus_kept'])
+                self.assertNotIn('focus_restored', out)
+        win32.focus_window.assert_not_called()
+        win32.user32.SetCursorPos.assert_not_called()
+
+    def test_a_popup_that_closed_does_not_keep_focus(self):
+        self.popups = set()
+        self.assertTrue(self.give_back(10)['focus_restored'])
 
     def test_foreground_key_gives_focus_back(self):
         desk = Desktop()
